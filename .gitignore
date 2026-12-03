@@ -224,3 +224,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# debug.sh headless stack artifacts (weston/driftwm runtime dir, logs, captures, fixture desktop)
+debug/run/
+debug/logs/
+debug/shots/
+debug/desktop/

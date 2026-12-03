@@ -1,0 +1,37 @@
+# DriftWM config for ./debug.sh — a nested headless session (weston → driftwm → apps).
+#
+# This is deliberately the *same* configuration we tell users to write, so the debug
+# run exercises the real code path: `widget = "movable"` icons, and auxiliary windows
+# under their own app ids (window-rule booleans are sticky-on, so a dialog can never be
+# un-widgeted by a second rule — it has to be a different app_id).
+#
+# Validated on every boot by:  driftwm --check-config --config debug/driftwm.toml
+
+# The desktop layer. Left empty on purpose: ./debug.sh starts the app itself so it can
+# capture its log separately. Set DESKTOP_BIN here to test the autostart path instead:
+#   autostart = ["env DESKTOP_BIN=/path/to/driftwm-desktop /path/to/driftwm-desktop --desktop-dir $HOME/Desktop"]
+autostart = []
+
+# Desktop icons: canvas furniture that the user may move.
+[[window_rules]]
+app_id     = "driftwm.desktop"
+widget     = "movable"
+decoration = "none"
+
+# Rename / confirm / app-chooser windows: ordinary windows (title bar, focus, Alt-Tab).
+[[window_rules]]
+app_id        = "driftwm.desktop.dialog"
+focus_on_open = true
+
+# Desktop context menu window (§9.7 of PLAN.md).
+[[window_rules]]
+app_id        = "driftwm.desktop.menu"
+focus_on_open = true
+
+# Right-click on empty canvas opens the desktop menu through our own IPC.
+# Needs `driftwm-desktop` on PATH in the debug session; uncomment once it is installed.
+# [mouse.on-canvas]
+# right = "exec driftwm-desktop menu"
+
+# [keybindings]
+# "F9" = "exec driftwm-desktop menu"
