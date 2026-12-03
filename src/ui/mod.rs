@@ -10,6 +10,7 @@ pub mod dialogs;
 pub mod i18n;
 pub mod icon_window;
 pub mod menus;
+pub mod theme;
 
 use std::cell::RefCell;
 use std::rc::Rc;

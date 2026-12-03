@@ -17,7 +17,11 @@ save_debounce_ms = 300       # at most one state write per quiet stretch
 launch_debounce_ms = 800     # second launch of the same item inside this is suppressed
 show_hidden = false          # dotfiles on the desktop
 terminal = ""                # last resort for open_terminal_here, after the portal and $TERMINAL
-icon_theme = ""              # empty follows the system theme
+# Theme. Empty follows the system: the GTK 4/3 settings.ini, then KDE's kdeglobals,
+# then anything installed. Every name here must exist on disk to be used at all.
+icon_theme = ""              # e.g. "breeze-dark" — icon theme for files and launchers
+gtk_theme = ""               # e.g. "Breeze-Dark" — must ship gtk-4.0/gtk.css
+#prefer_dark = true          # force the dark variant; unset follows the system
 
 [grid]
 columns = 8

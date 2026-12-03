@@ -8,7 +8,7 @@
 //! guess about the screen — the grid stores canvas points, the compositor turns them into
 //! window positions, and the snapshot tells us what it did (§5.1).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -110,6 +110,8 @@ pub struct Core {
     outputs: Vec<OutputInfo>,
 
     latches: actions::Latches,
+    /// Placeholder icons are one configuration story, not one per file: told once.
+    warned_icons: Cell<bool>,
     hidden: bool,
     menus: menus::OpenMenus,
     anchor: gtk4::Window,
@@ -217,6 +219,7 @@ impl Core {
             zoom: 1.0,
             outputs: Vec::new(),
             latches: actions::Latches::default(),
+            warned_icons: Cell::new(false),
             hidden: false,
             menus: menus::OpenMenus::default(),
             anchor,
@@ -264,11 +267,21 @@ impl Core {
         }
         let display = gtk4::gdk::Display::default()?;
         let theme = gtk4::IconTheme::for_display(&display);
-        item.icon_candidates
+        let hit = item
+            .icon_candidates
             .iter()
             .find(|name| theme.has_icon(name))
-            .cloned()
-            .or_else(|| item.icon_candidates.first().cloned())
+            .cloned();
+        if hit.is_none() && !self.warned_icons.replace(true) {
+            // Every candidate missing is never the file's fault: the theme in force has
+            // nothing in it, so GTK will paint its internal `image-missing` everywhere.
+            tracing::warn!(
+                "icon theme {} resolves nothing; icons will be placeholders \
+                 (set [desktop] icon_theme, or install the theme)",
+                ui::theme::resolved_icon_theme().unwrap_or_else(|| "<none>".into())
+            );
+        }
+        hit.or_else(|| item.icon_candidates.first().cloned())
     }
 
     fn window_for(&self, name: &str) -> Option<Rc<IconWindow>> {
@@ -1308,6 +1321,17 @@ fn answered_within(
     rx.recv_timeout(budget).unwrap_or(false)
 }
 
+/// Hand `[desktop]`'s theme knobs and everything the session records to GTK, and log
+/// what was chosen. Cheap and idempotent, so a config reload re-runs it.
+fn apply_look(cfg: &ConfigFile) {
+    let look = ui::theme::discover(&ui::theme::Overrides {
+        icon_theme: cfg.desktop.icon_theme.clone(),
+        gtk_theme: cfg.desktop.gtk_theme.clone(),
+        prefer_dark: cfg.desktop.prefer_dark,
+    });
+    ui::theme::apply(&look);
+}
+
 pub fn run(_args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Result<()> {
     // Before a single window: the first daemon owns the bus name, and a second one would
     // spend its life fighting it over every position.
@@ -1331,6 +1355,7 @@ pub fn run(_args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Resu
         // Report at startup the same way `config check` does, then carry on without them.
         tracing::warn!("{p}");
     }
+    apply_look(&cfg);
     let lang = lang.unwrap_or_else(|| cfg.desktop.lang.clone());
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -1372,6 +1397,8 @@ pub fn run(_args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Resu
                                 );
                                 core.i18n
                                     .set_lang(&crate::ui::i18n::detect(&core.cfg.desktop.lang));
+                                apply_look(&core.cfg);
+                                core.warned_icons.set(false);
                                 core.sync_windows();
                                 core.place_all();
                                 tracing::info!("config reloaded");
