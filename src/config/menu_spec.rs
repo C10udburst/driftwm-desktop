@@ -438,26 +438,49 @@ mod tests {
         );
     }
 
+    /// Two guarantees, because the catalogue is now two things: the English string that
+    /// is linked in and must never be short a key, and whatever `assets/locales/*.json`
+    /// ships beside it, which is data and rots quietly if nobody checks.
     #[test]
-    fn every_builtin_id_has_a_default_in_the_locale_catalogue() {
-        let cat: BTreeMap<String, String> =
+    fn every_builtin_id_has_a_label_in_english_and_in_every_shipped_file() {
+        let keys: Vec<&str> = crate::menu::builtin::ALL
+            .iter()
+            .map(|b| b.label_key())
+            .collect();
+        let english: BTreeMap<String, String> =
             serde_json::from_str(crate::config::default::LOCALES[0].1).unwrap();
-        for b in crate::menu::builtin::ALL {
-            assert!(
-                cat.contains_key(b.label_key()),
-                "missing key {}",
-                b.label_key()
-            );
+        for key in &keys {
+            assert!(english.contains_key(*key), "English is missing {key}");
         }
-        let pl: BTreeMap<String, String> =
-            serde_json::from_str(crate::config::default::LOCALES[1].1).unwrap();
-        for b in crate::menu::builtin::ALL {
-            assert!(
-                pl.contains_key(b.label_key()),
-                "missing pl key {}",
-                b.label_key()
-            );
+        assert_eq!(
+            crate::config::default::LOCALES
+                .iter()
+                .map(|(l, _)| *l)
+                .collect::<Vec<_>>(),
+            vec!["en"],
+            "only the fallback language is compiled in"
+        );
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/locales");
+        let mut shipped = 0;
+        for entry in std::fs::read_dir(&dir).expect("assets/locales") {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            shipped += 1;
+            let body = std::fs::read_to_string(&path).unwrap();
+            let map: BTreeMap<String, String> = serde_json::from_str(&body)
+                .unwrap_or_else(|e| panic!("{} is not valid JSON: {e}", path.display()));
+            for key in &keys {
+                assert!(
+                    map.contains_key(*key),
+                    "{} is missing {key}",
+                    path.file_name().unwrap().to_string_lossy()
+                );
+            }
         }
+        assert!(shipped >= 1, "the English file ships beside the binary too");
     }
 
     #[test]

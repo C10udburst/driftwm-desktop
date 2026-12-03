@@ -207,6 +207,46 @@ impl Args {
                 );
                 Ok(Invocation::Handled)
             }
+            Action::Status => {
+                // Read straight off the bus: the running desktop publishes the same blob
+                // the D-Bus `Status` method returns, so the CLI adds nothing but format.
+                let value = service::remote_status()?;
+                if self.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&value)
+                            .map_err(|e| Error::other(format!("status: {e}")))?
+                    );
+                } else {
+                    let get = |k: &str| value.get(k).cloned().unwrap_or(serde_json::Value::Null);
+                    println!(
+                        "{} items, icon size {}{}, on {}",
+                        get("items"),
+                        get("icon_size").as_str().unwrap_or("?"),
+                        if get("hidden").as_bool().unwrap_or(false) {
+                            " (hidden)"
+                        } else {
+                            ""
+                        },
+                        get("desktop_dir").as_str().unwrap_or("?"),
+                    );
+                    if let (Some(x), Some(y)) = (
+                        get("camera").get(0).and_then(|v| v.as_f64()),
+                        get("camera").get(1).and_then(|v| v.as_f64()),
+                    ) {
+                        println!(
+                            "camera {x:.0} {y:.0}  zoom {:.3}",
+                            get("zoom").as_f64().unwrap_or(1.0)
+                        );
+                    }
+                    println!("state  {}", get("state_file").as_str().unwrap_or("?"));
+                    println!(
+                        "driftwm {}",
+                        get("compositor").as_str().unwrap_or("not connected")
+                    );
+                }
+                Ok(Invocation::Handled)
+            }
             other => {
                 let cmd = to_command(&other)?;
                 if self.dry_run {

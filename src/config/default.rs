@@ -6,8 +6,4 @@
 /// `assets/menu.default.toml` — also what `config init` writes.
 pub const MENU_DEFAULT: &str = include_str!("../../assets/menu.default.toml");
 
-/// Built-in catalogues; on disk they stay editable JSON (translation PRs stay trivial).
-pub const LOCALES: &[(&str, &str)] = &[
-    ("en", include_str!("../../assets/locales/en.json")),
-    ("pl", include_str!("../../assets/locales/pl.json")),
-];
+pub const LOCALES: &[(&str, &str)] = &[("en", include_str!("../../assets/locales/en.json"))];

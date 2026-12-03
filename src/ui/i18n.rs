@@ -18,35 +18,16 @@ pub struct I18n {
 }
 
 impl I18n {
-    /// The built-in catalogues, then `<datadir>/locales/*.json` overriding and adding —
-    /// so the packaged tree stays editable without a rebuild.
+    /// The built-in English, then every `locales/*.json` on disk overriding and adding:
+    /// `datadir` if one was given, then the tree the package installed, then the user's
+    /// own. A translation is a file, so a new language never needs a rebuild.
     pub fn load(datadir: Option<&Path>) -> Self {
         let mut maps: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         for (lang, body) in crate::config::default::LOCALES {
             merge(&mut maps, lang, body);
         }
-        if let Some(dir) = datadir {
-            let dir = dir.join("locales");
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for e in entries.flatten() {
-                    let path = e.path();
-                    if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                        continue;
-                    }
-                    let stem = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_lowercase())
-                        .unwrap_or_default();
-                    match std::fs::read_to_string(&path) {
-                        Ok(text) => {
-                            if !merge(&mut maps, &stem, &text) {
-                                tracing::warn!(path = %path.display(), "unreadable locale catalogue");
-                            }
-                        }
-                        Err(err) => tracing::warn!(path = %path.display(), "locale file: {err}"),
-                    }
-                }
-            }
+        for dir in locale_dirs(datadir) {
+            read_dir_locales(&mut maps, &dir);
         }
         if !maps.contains_key("en") {
             tracing::warn!("the English catalogue is missing; menus will show raw keys");
@@ -93,6 +74,81 @@ impl I18n {
             .get(&self.lang)
             .map(|m| m.contains_key(key))
             .unwrap_or(false)
+    }
+}
+
+/// Where catalogues live: the explicit `datadir`, then the tree the package installed
+/// (`$DRIFTWM_DESKTOP_DATADIR`, else `$XDG_DATA_HOME`, else each `$XDG_DATA_DIRS`), then
+/// `$XDG_CONFIG_HOME/driftwm-desktop/locales`, which is where a translation sits while it
+/// is being written. Every one that exists is read, later files winning over earlier.
+fn locale_dirs(datadir: Option<&Path>) -> Vec<std::path::PathBuf> {
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(d) = datadir {
+        push_tree(&mut out, d);
+    }
+    if let Some(d) = std::env::var_os("DRIFTWM_DESKTOP_DATADIR").filter(|v| !v.is_empty()) {
+        push_tree(&mut out, std::path::Path::new(&d));
+    }
+    if let Some(d) = dirs::data_dir() {
+        push_data(&mut out, &d);
+    }
+    if let Some(list) = std::env::var_os("XDG_DATA_DIRS") {
+        for entry in std::env::split_paths(&list).filter(|e| !e.as_os_str().is_empty()) {
+            push_data(&mut out, &entry);
+        }
+    }
+    if let Some(d) = dirs::config_dir() {
+        push_data(&mut out, &d);
+    }
+    // A source tree is its own datadir: `cargo run` and the tests see `assets/locales`
+    // without anybody installing anything.
+    push_locales(
+        &mut out,
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("assets"),
+    );
+    out.retain(|p| p.is_dir());
+    out
+}
+
+/// `<tree>/locales`, for a tree that already is the program's data tree.
+fn push_locales(out: &mut Vec<std::path::PathBuf>, tree: &Path) {
+    let p = tree.join("locales");
+    if !out.contains(&p) {
+        out.push(p);
+    }
+}
+
+fn push_tree(out: &mut Vec<std::path::PathBuf>, tree: &Path) {
+    push_locales(out, tree);
+}
+
+/// `<root>/driftwm-desktop/locales`, for one entry of an XDG data-dirs list.
+fn push_data(out: &mut Vec<std::path::PathBuf>, root: &Path) {
+    push_tree(out, &root.join("driftwm-desktop"));
+}
+
+/// Merge every `*.json` in `dir`, each named by its stem: `de.json` is German.
+fn read_dir_locales(maps: &mut BTreeMap<String, BTreeMap<String, String>>, dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                if !merge(maps, &stem, &text) {
+                    tracing::warn!(path = %path.display(), "unreadable locale catalogue");
+                }
+            }
+            Err(err) => tracing::warn!(path = %path.display(), "locale file: {err}"),
+        }
     }
 }
 
@@ -184,14 +240,30 @@ mod tests {
     }
 
     #[test]
-    fn built_in_catalogues_cover_both_languages() {
+    fn english_is_compiled_in_and_a_file_adds_a_language() {
+        // The binary carries the fallback language and nothing else: a translation that
+        // lives in the text segment can only be fixed by recompiling it.
         let c = i18n();
-        let langs = c.languages();
-        assert!(langs.contains(&"en".to_string()) && langs.contains(&"pl".to_string()));
         assert_eq!(c.tr("trash", &[]), "Move to Trash");
-        let mut pl = i18n();
+        let built_in = crate::config::default::LOCALES;
+        assert_eq!(
+            built_in.iter().map(|(l, _)| *l).collect::<Vec<_>>(),
+            vec!["en"],
+            "English alone is linked in"
+        );
+
+        // Everything else arrives as data, and is honoured the moment it is on disk.
+        let dir = std::env::temp_dir().join(format!("dw-i18n-add-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("locales")).unwrap();
+        std::fs::write(
+            dir.join("locales/pl.json"),
+            r#"{"trash": "Przenieś do kosza"}"#,
+        )
+        .unwrap();
+        let mut pl = I18n::load(Some(&dir));
         pl.set_lang("pl");
         assert_eq!(pl.tr("trash", &[]), "Przenieś do kosza");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

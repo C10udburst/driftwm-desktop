@@ -50,25 +50,38 @@ const GROUP: &str = "Desktop Entry";
 /// to the unlocalised key, like every other desktop.
 pub fn load(path: &Path, lang: &str) -> Result<Launcher> {
     let kf = KeyFile::new();
-    kf.load_from_file(path, gtk4::glib::KeyFileFlags::NONE)
+    // `KEEP_TRANSLATIONS`, and not by preference: with `NONE`, GLib throws away every
+    // `Name[xx]` whose locale the process is not already running in, so a Polish launcher
+    // on an English machine has no translation left to find. Ask for them all and pick
+    // the language ourselves.
+    kf.load_from_file(path, gtk4::glib::KeyFileFlags::KEEP_TRANSLATIONS)
         .map_err(|e| Error::other(format!("parse {}: {e}", path.display())))?;
     Ok(from_keyfile(&kf, lang))
 }
 
 /// Split out from `load` so a test can hand it a `KeyFile` built from a string.
 pub fn from_keyfile(kf: &KeyFile, lang: &str) -> Launcher {
-    let string = |key: &str| -> Option<String> {
-        kf.locale_string(GROUP, key, Some(lang))
+    // `Name[<lang>]` first, asked for by name. GLib's own `locale_string` consults the
+    // process's locale variants, so on a machine without the locale installed it answers
+    // with the unlocalised value — and a `Name[pl]` sitting in the file is not something
+    // to miss because the C library has never heard of Polish.
+    let trimmed = |k: &str| {
+        kf.string(GROUP, k)
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            // `locale_string` errors when only the unlocalised key exists.
+    };
+    let string = |key: &str| -> Option<String> {
+        trimmed(&format!("{key}[{lang}]"))
             .or_else(|| {
-                kf.string(GROUP, key)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
+                let base = lang.split(['.', '@', '_']).next().unwrap_or(lang);
+                let prefixed = format!("{key}[{base}");
+                let keys = kf.keys(GROUP).unwrap_or_default();
+                keys.iter()
+                    .filter(|k| k.starts_with(prefixed.as_str()))
+                    .find_map(|k| trimmed(k))
             })
+            .or_else(|| trimmed(key))
     };
     let flag = |key: &str| kf.boolean(GROUP, key).unwrap_or(false);
     let list = |key: &str| -> Vec<String> {
@@ -221,7 +234,8 @@ mod tests {
 
     fn kf(text: &str) -> KeyFile {
         let kf = KeyFile::new();
-        kf.load_from_data(text, gtk4::glib::KeyFileFlags::NONE)
+        // Same rule as `load`: locale variants survive only when asked for.
+        kf.load_from_data(text, gtk4::glib::KeyFileFlags::KEEP_TRANSLATIONS)
             .unwrap();
         kf
     }

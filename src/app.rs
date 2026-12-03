@@ -1283,7 +1283,28 @@ fn launch_key(item: &DesktopItem) -> String {
 }
 
 /// Start the desktop and run until the bus, a menu or the compositor asks us to stop.
+/// Is another desktop already on the bus? Asked on a worker thread with a deadline: the
+/// bus name is the lock that keeps two daemons from drawing the same canvas twice, but a
+/// session bus that is up and not answering must never be able to stop a desktop starting.
+/// So a silent bus answers "no", and this instance carries on without the lock.
+fn already_running() -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::ipc::service::instance_up());
+    });
+    rx.recv_timeout(std::time::Duration::from_millis(1500))
+        .unwrap_or(false)
+}
+
 pub fn run(_args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Result<()> {
+    // Before a single window: the first daemon owns the bus name, and a second one would
+    // spend its life fighting it over every position.
+    if already_running() {
+        return Err(Error::other(format!(
+            "{} is already owned by another driftwm-desktop",
+            crate::ipc::service::BUS_NAME
+        )));
+    }
     ui::init()?;
     let (cfg, existed) = ConfigFile::load(&paths.config)?;
     if existed {

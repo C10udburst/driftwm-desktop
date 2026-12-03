@@ -87,14 +87,16 @@ pub fn user_config_file() -> Option<PathBuf> {
         .map(|d| d.join("driftwm-desktop").join("config.toml"))
 }
 
+/// Where the state file lives. This only *names* the directory — resolving a path must
+/// not have side effects, or `config check` and `--dry-run` cannot run anywhere the home
+/// directory is read-only. The writers (`PositionStore::save`, the launch counters) create
+/// it when they have something to put there.
 fn state_home() -> Result<PathBuf> {
-    let dir = std::env::var_os("XDG_STATE_HOME")
+    std::env::var_os("XDG_STATE_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("state")))
-        .ok_or_else(|| Error::Config("no $XDG_STATE_HOME and no $HOME".into()))?;
-    std::fs::create_dir_all(&dir).map_err(|e| Error::io("create state dir", e))?;
-    Ok(dir)
+        .ok_or_else(|| Error::Config("no $XDG_STATE_HOME and no $HOME".into()))
 }
 
 pub fn state_file() -> Result<PathBuf> {
