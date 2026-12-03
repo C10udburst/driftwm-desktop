@@ -51,9 +51,20 @@ impl AppId {
     }
 }
 
-/// RAII: GTK fixes a surface's Wayland app_id from the process name when the surface is
-/// created and overwrites it again at map, so the process is named only for the
-/// duration of `realize` + `present`. Measured on GTK 4.22.5.
+/// The id a window carries when nothing said otherwise: the process name, which
+/// [`init`] sets to the icon id before `gtk::init` so that a window realized outside any
+/// guard is still recognisably ours rather than `driftwm-desktop`, the name of the file.
+pub const APP_ID: &str = AppId::ICON;
+
+/// RAII: GTK takes a surface's Wayland app_id from the process name when the surface is
+/// created and writes it again at map, so the process is named only for the duration of
+/// `realize` + `present`. Measured on GTK 4.22.5 under `weston ← driftwm`, where three
+/// windows in one process came out with three ids and three rule matches.
+///
+/// That is a library behaviour, not a protocol promise, so identity is also written into
+/// the title — see [`ICON_TITLE_PREFIX`] — and every consumer reads the title first. If a
+/// future GTK stops honouring the per-window id, `doctor` says so instead of the desktop
+/// quietly becoming furniture.
 pub struct AppIdGuard {
     previous: Option<gtk4::glib::GString>,
 }
@@ -79,9 +90,55 @@ impl Drop for AppIdGuard {
     }
 }
 
+/// The prefix on every icon window's title.
+///
+/// The second identity, and the one that costs nothing to honour: icons are undecorated,
+/// so the prefix is invisible on the desktop and visible to the compositor, which matches
+/// titles in its window rules either way. It also means `doctor` can tell an icon from a
+/// menu or a dialog even when every window of ours has arrived under the same id — the
+/// failure in which the rename dialog becomes desktop furniture, with no keyboard focus and
+/// no close button, and the person says "the dialog's buttons do nothing".
+///
+/// A session may therefore be configured either way, and both are correct:
+///
+/// ```toml
+/// # by id, which is how the plan specified it
+/// [[window_rules]]
+/// app_id = "driftwm.desktop"
+/// widget = "movable"
+/// decoration = "none"
+///
+/// # …or narrowed by title, which also pins the ids of a GTK that stopped honouring them
+/// [[window_rules]]
+/// app_id = "driftwm.desktop"
+/// title  = "driftwm-desktop-icon-*"
+/// widget = "movable"
+/// decoration = "none"
+/// ```
+pub const ICON_TITLE_PREFIX: &str = "driftwm-desktop-icon-";
+
+/// The title an icon window carries.
+pub fn icon_title(name: &str) -> String {
+    format!("{ICON_TITLE_PREFIX}{name}")
+}
+
+/// The item behind a title, or `None` when the window is not an icon.
+///
+/// A file really called `driftwm-desktop-icon-report.pdf` would be read as ours with the
+/// prefix eaten. Nobody will name a file that; the alternative is trusting a library
+/// behaviour that the compositor can only be asked about after the fact.
+pub fn icon_name_of(title: &str) -> Option<&str> {
+    title
+        .strip_prefix(ICON_TITLE_PREFIX)
+        .filter(|n| !n.is_empty())
+}
+
 /// Initialise GTK, mapping its error onto ours. Only the UI paths call this: `status`,
 /// `config check` and the forwarding subcommands stay GTK-free (§10).
 pub fn init() -> Result<()> {
+    // Before `gtk::init`, because that is where the id is read: a desktop whose windows
+    // reach the compositor as `driftwm-desktop` (the binary's name) matches no rule at all.
+    gtk4::glib::set_prgname(Some(APP_ID));
     gtk4::init().map_err(|e| Error::gui("gtk::init", e.to_string()))
 }
 
@@ -260,7 +317,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn app_ids_are_the_three_we_document() {
+    fn the_ids_are_the_three_we_document() {
         let ids: Vec<&str> = AppId::all().iter().map(|a| a.id()).collect();
         assert_eq!(
             ids,
@@ -268,17 +325,21 @@ mod tests {
                 "driftwm.desktop",
                 "driftwm.desktop.dialog",
                 "driftwm.desktop.menu"
-            ]
+            ],
+            "a rule in someone's driftwm.toml is written against these exact strings"
         );
         // Distinct, because a sticky-on rule cannot be undone by a second rule.
         let mut sorted = ids.clone();
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), 3);
+        // The process default is the icon id, so a window realized outside any guard is
+        // still ours rather than the name of the binary.
+        assert_eq!(APP_ID, AppId::ICON);
     }
 
     #[test]
-    fn the_guard_restores_the_process_name() {
+    fn the_guard_names_the_process_only_for_the_call() {
         gtk4::glib::set_prgname(Some("original"));
         {
             let _g = AppIdGuard::new(AppId::Dialog.id());
@@ -288,14 +349,40 @@ mod tests {
             );
         }
         assert_eq!(gtk4::glib::prgname().as_deref(), Some("original"));
+
+        gtk4::glib::set_prgname(Some("original"));
+        let seen = AppIdGuard::with(AppId::Menu.id(), gtk4::glib::prgname);
+        assert_eq!(seen.as_deref(), Some("driftwm.desktop.menu"));
+        assert_eq!(gtk4::glib::prgname().as_deref(), Some("original"));
     }
 
     #[test]
-    fn with_names_the_process_only_for_the_call() {
-        gtk4::glib::set_prgname(Some("original"));
-        let value = AppIdGuard::with(AppId::Menu.id(), gtk4::glib::prgname);
-        assert_eq!(value.as_deref(), Some("driftwm.desktop.menu"));
-        assert_eq!(gtk4::glib::prgname().as_deref(), Some("original"));
+    fn an_icon_title_round_trips_to_the_item_and_back() {
+        let title = icon_title("notes.txt");
+        assert_eq!(title, "driftwm-desktop-icon-notes.txt");
+        assert_eq!(icon_name_of(&title), Some("notes.txt"));
+        assert_eq!(
+            icon_name_of("driftwm-desktop-icon-My Folder/report.pdf"),
+            Some("My Folder/report.pdf"),
+            "the name is whatever follows the prefix, separators and all"
+        );
+    }
+
+    #[test]
+    fn what_is_not_an_icon_is_not_read_as_one() {
+        // The rule makes icons widgets by matching this prefix, so a menu or a dialog must
+        // never match it — that is the whole reason a dialog can hold a keyboard.
+        for title in [
+            "driftwm-desktop-menu-4",
+            "Rename",
+            "New Folder",
+            "About driftwm-desktop",
+            ICON_TITLE_PREFIX,
+            "notes.txt",
+            "",
+        ] {
+            assert_eq!(icon_name_of(title), None, "{title:?} is not an icon");
+        }
     }
 
     #[test]

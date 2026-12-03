@@ -12,7 +12,7 @@ use gtk4::prelude::*;
 
 use crate::model::item::DesktopItem;
 use crate::model::size::IconSize;
-use crate::ui::AppIdGuard;
+use crate::ui::{icon_title, AppId, AppIdGuard};
 
 /// What the window should look like, worked out by the core: the icon is already
 /// resolved, the label already measured.
@@ -183,7 +183,7 @@ impl IconWindow {
         install_css();
 
         let window = gtk4::Window::builder()
-            .title(item.title())
+            .title(icon_title(item.title()))
             .decorated(false)
             .resizable(false)
             .build();
@@ -463,11 +463,11 @@ impl IconWindow {
         self.window.queue_resize();
     }
 
-    /// Realize + map under the icon app id (D4: order matters — `realize` creates the
-    /// `wl_surface`, `present` maps it, and GTK reads the app id from prgname at both).
+    /// Realize + map under the icon app id (D4: `realize` creates the `wl_surface`,
+    /// `present` maps it, and GTK reads the app id from the process name at both).
     pub fn show(&self) {
         let w = self.window.clone();
-        AppIdGuard::with(crate::ui::AppId::Icon.id(), || {
+        AppIdGuard::with(AppId::Icon.id(), || {
             gtk4::prelude::WidgetExt::realize(&w);
             w.present();
         });

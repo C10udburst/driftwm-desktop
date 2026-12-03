@@ -471,16 +471,23 @@ impl Core {
         self.win_ids.clear();
 
         let pid = std::process::id();
-        let ours = Client::our_windows(&state, ui::AppId::Icon.id(), pid);
+        // Both identities, because either can be the one the session is configured for:
+        // our own pid, our icon id, and a title that says icon rather than menu or dialog.
+        let ours: Vec<_> = Client::our_windows(&state, ui::AppId::Icon.id(), pid)
+            .into_iter()
+            .filter(|w| ui::icon_name_of(&w.title).is_some())
+            .collect();
         self.reported = ours
             .iter()
             .map(|w| (w.id, (w.position[0], w.position[1])))
             .collect();
         for w in &ours {
-            // The title is the item name; an unknown title is a window we no longer have
-            // an item for, and the compositor will close it when it is destroyed.
-            if self.items.contains_key(&w.title) {
-                self.win_ids.insert(w.title.clone(), w.id);
+            // An unknown name is a window we no longer have an item for; destroying the
+            // window is what closes it, and the compositor sees that.
+            if let Some(name) = ui::icon_name_of(&w.title) {
+                if self.items.contains_key(name) {
+                    self.win_ids.insert(name.to_string(), w.id);
+                }
             }
         }
         for w in &ours {
@@ -504,8 +511,11 @@ impl Core {
         let Some(wanted) = self.placed.get(&w.id).copied() else {
             return;
         };
+        let Some(name) = ui::icon_name_of(&w.title) else {
+            return;
+        };
         if off(reported, wanted, TOLERANCE) {
-            self.positions.set_position(&w.title, reported);
+            self.positions.set_position(name, reported);
             self.placed.insert(w.id, reported);
             self.save_positions();
         }
@@ -1148,7 +1158,8 @@ impl Core {
             return;
         };
         let pid = std::process::id();
-        let Some(window) = Client::our_windows(&state, crate::ui::AppId::Menu.id(), pid)
+        let ids = [crate::ui::AppId::Menu.id(), crate::ui::AppId::Icon.id()];
+        let Some(window) = Client::our_windows_any(&state, &ids, pid)
             .into_iter()
             .find(|w| w.title == title)
         else {

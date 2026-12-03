@@ -13,8 +13,12 @@
 autostart = []
 
 # Desktop icons: canvas furniture that the user may move.
+# Icons only. The title prefix is the belt to the app id's braces: one process carries three
+# ids, and if a GTK ever stops honouring them per window, this line keeps the rename dialog
+# from becoming desktop furniture with no keyboard and no close button.
 [[window_rules]]
 app_id     = "driftwm.desktop"
+title      = "driftwm-desktop-icon-*"
 widget     = "movable"
 decoration = "none"
 

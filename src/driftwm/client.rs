@@ -261,11 +261,33 @@ impl Client {
 
     /// Our own windows: `driftwm.desktop`, is_widget, and ours by PID — never a
     /// `starts_with` match, which would swallow `driftwm.desktop.dialog` (§D4).
+    ///
+    /// Deliberately not filtered on `is_widget`: one process has one app id, so this is the
+    /// only question the compositor can answer about ownership, and asking it also about
+    /// widgets means a session with no window rule reports no windows at all — the icons
+    /// then go unplaced and the reason is invisible. Whether a window is an icon, a menu or
+    /// a dialog is read from its title by the caller.
+    /// The same, for any of the ids this process uses.
+    ///
+    /// A menu is looked up this way because its id is the one thing that depends on a
+    /// library behaviour rather than on us: if GTK ever stops honouring a per-window id, the
+    /// menu window arrives under the process default and a strict single-id match finds
+    /// nothing — the menu would then open wherever the compositor felt like putting it, with
+    /// nothing in the log to say why.
+    pub fn our_windows_any(state: &StateInfo, app_ids: &[&str], pid: u32) -> Vec<WindowInfo> {
+        state
+            .windows
+            .iter()
+            .filter(|w| app_ids.contains(&w.app_id.as_str()) && w.pid == Some(pid))
+            .cloned()
+            .collect()
+    }
+
     pub fn our_windows(state: &StateInfo, app_id: &str, pid: u32) -> Vec<WindowInfo> {
         state
             .windows
             .iter()
-            .filter(|w| w.app_id == app_id && w.is_widget && w.pid == Some(pid))
+            .filter(|w| w.app_id == app_id && w.pid == Some(pid))
             .cloned()
             .collect()
     }
@@ -382,11 +404,16 @@ mod tests {
             layout_short: String::new(),
             windows: vec![
                 mk("driftwm.desktop", true, Some(42)),
-                // A `starts_with` filter would wrongly take both of these.
+                // A `starts_with` filter would wrongly take this too: one app id covers the
+                // process, and no other process claims a name under our dot.
                 mk("driftwm.desktop.dialog", true, Some(42)),
-                // Someone else's widget with our app_id is not ours either.
+                // Someone else's widget with our app_id is not ours either — the pid is the
+                // only ownership the compositor can be asked about.
                 mk("driftwm.desktop", true, Some(7)),
-                // Our own dialog is not a widget.
+                // Ours, and *not* a widget: whether a window is furniture is not this
+                // filter's business, because a session with no window rule would then
+                // report no windows and the icons would go unplaced for an invisible
+                // reason. The title says what a window is; see `ui::icon_name_of`.
                 mk("driftwm.desktop", false, Some(42)),
             ],
             fullscreen: vec![],
@@ -397,8 +424,8 @@ mod tests {
             active_bookmark: None,
         };
         let ours = Client::our_windows(&state, "driftwm.desktop", 42);
-        assert_eq!(ours.len(), 1);
-        assert_eq!(ours[0].app_id, "driftwm.desktop");
+        assert_eq!(ours.len(), 2, "our pid, exact app id, widget or not");
+        assert!(ours.iter().all(|w| w.app_id == "driftwm.desktop"));
     }
 
     #[test]

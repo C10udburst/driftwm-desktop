@@ -10,6 +10,7 @@
 //! Every question asked outside this process goes through [`crate::probe`], so a deaf bus
 //! costs a doctor run 1.2 seconds and not a Ctrl-C.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,7 +23,6 @@ use crate::ipc::service;
 use crate::model::position::PositionStore;
 use crate::probe;
 use crate::ui::i18n::I18n;
-use crate::ui::AppId;
 
 /// How long any one question may take. Everything here is local — a socket, a bus, a stat —
 /// and the two calls that could stall have both been given longer than they need.
@@ -293,12 +293,21 @@ fn compositor() -> Check {
     }
 }
 
-/// The assertion §10 was written for: did the widget rule fire?
+/// Did the widget rule fire — and did it fire narrowly enough?
 ///
-/// Icons are only icons because driftwm agrees `app_id = "driftwm.desktop"` is a desktop
-/// widget; if the rule is missing, our windows are ordinary floats and the desktop is a
-/// pile of overlapping frames. The ids are read from any process, so this does not care
-/// which pid opened them — the daemon's own pid is not knowable from here.
+/// One Wayland app id covers the whole process, because GTK4 fixes it from the process
+/// name and there is no per-window override. So a session's rule has to pick icons out by
+/// title, and both ways of getting that wrong are invisible until someone complains:
+///
+/// * matched too narrowly, or missing, and icons are ordinary floating windows — a desktop
+///   that is a pile of frames, in Alt-Tab, above the wallpaper;
+/// * matched too broadly — `app_id` alone matches the menus and the rename dialog too —
+///   and those become desktop furniture: no decorations, no keyboard focus, no close
+///   button. That is the report "the dialog cannot be closed, and its buttons do nothing".
+///
+/// Both are checked here, in the only place they can be: the compositor's own opinion of
+/// each window. Windows of our app id from any pid are considered, because `doctor` is a
+/// different process from the daemon.
 fn widget_rule() -> Check {
     let client = match Client::from_env() {
         Ok(c) => c,
@@ -309,44 +318,87 @@ fn widget_rule() -> Check {
         Some(Err(e)) => return Check::fail("widget-rule", format!("cannot read state: {e}")),
         None => return Check::warn("widget-rule", "the compositor did not answer"),
     };
-    let (icon, dialog, menu) = (AppId::Icon.id(), AppId::Dialog.id(), AppId::Menu.id());
     let ours: Vec<&_> = state
         .windows
         .iter()
-        .filter(|w| w.app_id == icon || w.app_id == dialog || w.app_id == menu)
+        .filter(|w| crate::ui::AppId::all().iter().any(|a| w.app_id == a.id()))
         .collect();
     if ours.is_empty() {
         return Check::warn(
             "widget-rule",
             format!(
-                "no window with app id {icon}, {} or {} in this session — start the \
-                 desktop to check the rule",
-                dialog, menu
+                "no window with our app ids ({} …) in this session — start the desktop to \
+                 check the rule",
+                crate::ui::AppId::ICON
             ),
         );
     }
-    let bad: Vec<String> = ours
+    let icons: Vec<&_> = ours
         .iter()
-        .filter(|w| (w.app_id == icon && !w.is_widget) || (w.app_id != icon && w.is_widget))
-        .map(|w| format!("#{} {} widget={}", w.id, w.app_id, w.is_widget))
+        .filter(|w| crate::ui::icon_name_of(&w.title).is_some())
+        .copied()
         .collect();
-    if bad.is_empty() {
+    let others: Vec<&_> = ours
+        .iter()
+        .filter(|w| crate::ui::icon_name_of(&w.title).is_none())
+        .copied()
+        .collect();
+
+    let mut wrong: Vec<String> = Vec::new();
+    for w in icons.iter().filter(|w| !w.is_widget) {
+        wrong.push(format!("#{} icon `{}` is not a widget", w.id, w.title));
+    }
+    for w in others.iter().filter(|w| w.is_widget) {
+        wrong.push(format!(
+            "#{} `{}` is a widget and must not be",
+            w.id, w.title
+        ));
+    }
+
+    let rule = format!(
+        r#"[[window_rules]]
+app_id = "{}"
+title  = "{}*"
+widget = "movable"
+decoration = "none""#,
+        crate::ui::APP_ID,
+        crate::ui::ICON_TITLE_PREFIX
+    );
+    if wrong.is_empty() {
+        // A collapsed set of ids is not a failure today — the title rule can still be right
+        // — but it is the thing that turns dialogs into furniture tomorrow, so it is said
+        // out loud while it is still only a warning.
+        let distinct: BTreeSet<&str> = ours.iter().map(|w| w.app_id.as_str()).collect();
+        if distinct.len() == 1 && ours.len() > 1 {
+            return Check::warn(
+                "widget-rule",
+                format!(
+                    "{} window(s), all under {} — the per-window app ids are not arriving, so \
+                     a rule on app_id alone cannot tell an icon from a dialog; narrow it with \
+                     `title = \"{}*\"`.",
+                    ours.len(),
+                    distinct.iter().next().unwrap_or(&""),
+                    crate::ui::ICON_TITLE_PREFIX
+                ),
+            );
+        }
         Check::ok(
             "widget-rule",
             format!(
-                "{} of our window(s), and every one of them is a widget or is not, exactly \
-                 as it should be",
-                ours.len()
+                "{} icon(s) widget, {} other window(s) not, which is the arrangement the \
+                 desktop needs",
+                icons.len(),
+                others.len()
             ),
         )
     } else {
         Check::fail(
             "widget-rule",
             format!(
-                "driftwm disagrees with the app ids: {} — the session config needs \
-                 `app_id = \"{icon}\"` with `widget = \"movable\"`, and the dialog and menu \
-                 ids must match no widget rule at all",
-                bad.join(", ")
+                "{} — driftwm was not told which of our windows are furniture. In \
+                 ~/.config/driftwm/config.toml:\n{}",
+                wrong.join("; "),
+                rule
             ),
         )
     }
