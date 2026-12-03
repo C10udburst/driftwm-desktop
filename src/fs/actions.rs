@@ -134,18 +134,81 @@ pub fn app_by_id(app_id: &str) -> Option<gtk4::gio::AppInfo> {
     })
 }
 
-/// Ask the desktop portal to pick an application.
+/// What the portal made of an "Open With…".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Portal {
+    /// The portal took the question and will show its own chooser — including when the
+    /// person then cancels. A decision was made; opening a second dialog that asks the
+    /// same thing is not what they answered.
+    Handled,
+    /// Nothing was asked. The caller falls back to the built-in chooser, and the string is
+    /// the reason for the log, not something to show the person.
+    Unavailable(String),
+}
+
+/// Ask the desktop portal to pick an application for a file, with `ask = true`.
 ///
-/// Not wired up: the zbus 6 typed-body inference for `OpenURI(ask = true)` needs a
-/// signature the compiler cannot settle, and the plan's fallback path — the built-in
-/// chooser in `ui::dialogs::choose_app`, fed by GIO's own association database — covers
-/// the same user need without a round trip. Kept as a documented gap rather than a
-/// half-typed call that would silently send the wrong D-Bus body.
-pub fn open_with_portal_ask(path: &Path, on_done: impl FnOnce(Result<()>) + 'static) {
-    let _ = path;
-    on_done(Err(Error::other(
-        "the OpenURI portal is not wired up; the built-in chooser is used instead",
-    )));
+/// `OpenURI` does not accept `file:` URIs, so a local file goes to `OpenFile`, which is
+/// handed the *descriptor*: open the file, pass it over, ask. Portal methods answer with a
+/// request object rather than with the outcome — the outcome arrives later, on that
+/// object's `Response` signal — and the only thing this caller branches on is whether a
+/// dialog is now on screen, which the successful reply already says. Waiting for the
+/// signal would need a timer this dependency set has no timer for, and a thread parked on
+/// a person's pace to sit through it, to learn something we do not act on. So we do not
+/// wait, and cancelling the portal's dialog means nothing opens, which is what cancelling
+/// means everywhere else.
+///
+/// Runs on a worker thread: `zbus::block_on` parks the calling thread, and the calling
+/// thread is the one that draws the desktop.
+pub fn open_with_portal(
+    path: &Path,
+    on_done: impl FnOnce(Portal) + Send + 'static,
+) -> std::result::Result<(), String> {
+    if !path.is_file() {
+        return Err("the portal opens files, and this is not one".into());
+    }
+    let path = path.to_path_buf();
+    let spawned = std::thread::Builder::new()
+        .name("portal-open-with".into())
+        .spawn(move || {
+            let answer = match zbus::block_on(open_file_ask(&path)) {
+                Ok(()) => Portal::Handled,
+                Err(reason) => {
+                    tracing::debug!("falling back to the built-in chooser: {reason}");
+                    Portal::Unavailable(reason)
+                }
+            };
+            on_done(answer);
+        });
+    spawned.map_err(|e| format!("cannot start the portal round trip: {e}"))?;
+    Ok(())
+}
+
+async fn open_file_ask(path: &Path) -> std::result::Result<(), String> {
+    // The aliases under `zvariant::` are deprecated in favour of the ones `zbus` re-exports.
+    use zbus::{Fd, OwnedObjectPath, OwnedVariant};
+
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("cannot open the file for the portal: {e}"))?;
+    let conn = zbus::Connection::session()
+        .await
+        .map_err(|e| format!("no session bus: {e}"))?;
+    let portal = zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.OpenURI",
+    )
+    .await
+    .map_err(|e| format!("no OpenURI portal: {e}"))?;
+
+    let mut options: HashMap<&str, OwnedVariant> = HashMap::new();
+    options.insert("ask", OwnedVariant::from(true));
+    let _request: OwnedObjectPath = portal
+        .call("OpenFile", &(String::new(), Fd::from(&file), &options))
+        .await
+        .map_err(|e| format!("OpenFile: {e}"))?;
+    Ok(())
 }
 
 /// Move to trash (FDO trash spec, via the `trash` crate — no `gio`/`kioclient` ladder).

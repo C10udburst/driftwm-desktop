@@ -9,7 +9,7 @@
 //! window positions, and the snapshot tells us what it did (§5.1).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +20,7 @@ use gtk4::prelude::*;
 use crate::cli::Args;
 use crate::config::menu_spec::{ConfigFile, Root};
 use crate::config::Paths;
-use crate::driftwm::protocol::{OutputInfo, StateInfo, WindowInfo};
+use crate::driftwm::protocol::{OutputInfo, Refusal, StateInfo, WindowInfo};
 use crate::driftwm::subscriber::{LatestSnapshot, Subscriber};
 use crate::driftwm::Client;
 use crate::error::{Error, Result};
@@ -33,12 +33,7 @@ use crate::model::item::DesktopItem;
 use crate::model::position::PositionStore;
 use crate::model::size::IconSize;
 use crate::model::store;
-use crate::ui::AppIdGuard;
 use crate::ui::{self, dialogs, i18n::I18n, icon_window::IconWindow, menus, Bridge, UiInbound};
-
-/// The title of the 1×1 surface a canvas menu anchors to; the core resolves its driftwm
-/// window id from the snapshot by this string.
-pub const MENU_ANCHOR_TITLE: &str = "driftwm-desktop-menu-anchor";
 
 /// Distance in canvas units, either axis: the compositor settles in integer steps and a
 /// frame can be one pixel off after a resize.
@@ -92,7 +87,6 @@ pub struct Core {
     /// Item name → the compositor's window id, relearned from every snapshot. Ids are
     /// never durable, so this map is rebuilt rather than saved (§8).
     win_ids: HashMap<String, u64>,
-    anchor_id: Option<u64>,
     /// The last point we asked the compositor for each of our windows to sit at, per
     /// window id. A report that differs from this *after* we asked is the user's drag;
     /// a report from a window we never asked about is the compositor's own initial
@@ -110,9 +104,19 @@ pub struct Core {
     outputs: Vec<OutputInfo>,
 
     latches: actions::Latches,
+    /// The items the user selected with click, Ctrl+click or Shift+click, and what Ctrl+C
+    /// copies. A desktop widget cannot grab the pointer, so the selection is simply ours to
+    /// remember — and to repaint whenever the scan changes what is on the canvas.
+    selected: BTreeSet<String>,
+    /// The last item clicked without Shift: the end a Shift+click extends the selection
+    /// from, kept because clicking a second icon must not move it.
+    select_anchor: Option<String>,
     hidden: bool,
     menus: menus::OpenMenus,
-    anchor: gtk4::Window,
+    /// The menu that is open and has not been placed yet: its window title and the canvas
+    /// point it wants. Placed from a snapshot, because a Wayland client cannot place itself
+    /// and the compositor only knows the window exists once it is mapped (§D7).
+    menu_wanted: Option<(String, Point)>,
     /// The rendered models stay alive while their surface is open.
     _rendered: Vec<render::Rendered>,
     /// Where an item was before it went to trash, so a restore from trash can put it back
@@ -192,9 +196,6 @@ impl Core {
         let (service, status) = crate::ipc::service::start(bridge.clone(), Arc::clone(&stop))?;
         let _watcher = watcher::spawn(&paths.desktop_dir, Some(&paths.config), bridge.clone())?;
 
-        // The anchor surface exists once, is invisible, and is what canvas menus hang from.
-        let anchor = AppIdGuard::with(crate::ui::AppId::Menu.id(), menus::make_anchor);
-
         let core = Rc::new(RefCell::new(Core {
             paths,
             cfg,
@@ -207,7 +208,6 @@ impl Core {
             grid,
             windows: Vec::new(),
             win_ids: HashMap::new(),
-            anchor_id: None,
             placed: HashMap::new(),
             asked_size: HashMap::new(),
             reported: HashMap::new(),
@@ -217,9 +217,11 @@ impl Core {
             zoom: 1.0,
             outputs: Vec::new(),
             latches: actions::Latches::default(),
+            selected: BTreeSet::new(),
+            select_anchor: None,
             hidden: false,
             menus: menus::OpenMenus::default(),
-            anchor,
+            menu_wanted: None,
             _rendered: Vec::new(),
             scratch: HashMap::new(),
             main_loop,
@@ -248,6 +250,7 @@ impl Core {
             icon: self.resolve_icon(item),
             size: self.positions.icon_size(&item.name),
             hovered: false,
+            selected: self.selected.contains(&item.name),
             drag_threshold_px: self.cfg.desktop.drag_threshold_px,
         }
     }
@@ -308,13 +311,56 @@ impl Core {
                 window.destroy();
             }
             self.positions.forget(&name);
+            self.selected.remove(&name);
         }
     }
 
     fn on_widget_event(&mut self, ev: ui::icon_window::WidgetEvent) {
         use ui::icon_window::WidgetEvent as Ev;
         match ev {
-            Ev::Activated { name, double } => self.activate(&name, double),
+            Ev::Activated {
+                name,
+                double,
+                ctrl,
+                shift,
+            } => {
+                if double {
+                    // The second press launches. Whatever the first press selected is
+                    // moot: the thing under the pointer is the thing being opened.
+                    self.selected.clear();
+                    self.select_anchor = Some(name.clone());
+                    self.paint_selection();
+                    self.activate(&name, true);
+                } else {
+                    self.select(&name, ctrl, shift);
+                }
+            }
+            Ev::Shortcut { what, .. } => {
+                use ui::icon_window::Shortcut as K;
+                match what {
+                    K::Copy => self.clipboard_offer(&self.selection_paths(), false),
+                    K::Cut => self.clipboard_offer(&self.selection_paths(), true),
+                    K::Paste => self.paste(),
+                    K::Trash => {
+                        let names: Vec<String> = self.selected.iter().cloned().collect();
+                        for name in names {
+                            self.trash_one(&name);
+                        }
+                    }
+                    K::Rename => {
+                        if let Some(first) = self.selected.iter().next() {
+                            let first = first.clone();
+                            self.rename_one(&first);
+                        }
+                    }
+                    K::Deselect => self.clear_selection(),
+                    K::SelectAll => {
+                        self.selected = self.items.keys().cloned().collect();
+                        self.select_anchor = self.selected.iter().next().cloned();
+                        self.paint_selection();
+                    }
+                }
+            }
             Ev::ContextMenu { name, screen } => self.open_menu(
                 Root::Icon,
                 Some(name),
@@ -340,6 +386,64 @@ impl Core {
         }
     }
 
+    /// Click one item: plain replaces the selection, Ctrl toggles membership, Shift
+    /// extends from the anchor along the scan order the icons are laid out in.
+    fn select(&mut self, name: &str, ctrl: bool, shift: bool) {
+        let anchor = self.select_anchor.clone();
+        if shift {
+            if let Some(from) = anchor.as_deref() {
+                let order: Vec<String> =
+                    self.windows.iter().map(|w| w.name().to_string()).collect();
+                let range = range_between(&order, from, name);
+                if !range.is_empty() {
+                    if ctrl {
+                        self.selected.extend(range);
+                    } else {
+                        self.selected = range.into_iter().collect();
+                    }
+                    self.paint_selection();
+                    return;
+                }
+            }
+            self.selected.insert(name.to_string());
+        } else if ctrl {
+            if !self.selected.remove(name) {
+                self.selected.insert(name.to_string());
+            }
+        } else {
+            self.selected.clear();
+            self.selected.insert(name.to_string());
+        }
+        self.select_anchor = Some(name.to_string());
+        self.paint_selection();
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.select_anchor = None;
+        self.paint_selection();
+    }
+
+    /// Push the selection onto every window. Cheap and total: the set is small and a
+    /// class the widget already has is not re-added.
+    fn paint_selection(&mut self) {
+        for window in &self.windows {
+            let on = self.selected.contains(window.name());
+            window.set_selected(on);
+        }
+        self.update_status();
+    }
+
+    /// The selected paths, in scan order rather than the map's order, because a paste and
+    /// a clipboard offer should present them the way they appear on the canvas.
+    fn selection_paths(&self) -> Vec<std::path::PathBuf> {
+        self.windows
+            .iter()
+            .filter(|w| self.selected.contains(w.name()))
+            .map(|w| w.path().to_path_buf())
+            .collect()
+    }
+
     // ------------------------------------------------------------------ compositor
 
     fn on_snapshot(&mut self, state: StateInfo) {
@@ -361,18 +465,11 @@ impl Core {
                 self.win_ids.insert(w.title.clone(), w.id);
             }
         }
-        self.anchor_id = ours
-            .iter()
-            .find(|w| w.title == MENU_ANCHOR_TITLE)
-            .map(|w| w.id);
-
         for w in &ours {
-            if w.title == MENU_ANCHOR_TITLE {
-                continue;
-            }
             self.reconcile(w);
         }
         self.place_all();
+        self.place_menu();
         self.update_status();
     }
 
@@ -390,8 +487,7 @@ impl Core {
             return;
         };
         if off(reported, wanted, TOLERANCE) {
-            self.positions
-                .set_position(&w.title, reported, Some((w.size[0], w.size[1])));
+            self.positions.set_position(&w.title, reported);
             self.placed.insert(w.id, reported);
             self.save_positions();
         }
@@ -442,10 +538,13 @@ impl Core {
                 }
             }
             if self.positions.position(&name).is_none() {
-                self.positions.set_position(&name, centre, Some(size));
+                self.positions.set_position(&name, centre);
             }
             if self.asked_size.get(&id).map(|s| *s != size).unwrap_or(true) {
-                let old = self.positions.size_of_window(&name).unwrap_or(size);
+                // The size we last asked for is the size the window has, and it is already
+                // in memory — remembering the measurement in the state file as well only
+                // meant a relayout rewrote the file to record what was about to change.
+                let old = self.asked_size.get(&id).copied().unwrap_or(size);
                 // A size change moves the centre if the top edge is to stay put (§6).
                 let anchored = Grid::reanchor(centre, old, size);
                 if let Err(e) = client.resize(id, size.0, size.1) {
@@ -457,7 +556,7 @@ impl Core {
                 self.asked_size.insert(id, size);
                 self.placed.insert(id, anchored);
                 if anchored != centre {
-                    self.positions.set_position(&name, anchored, Some(size));
+                    self.positions.set_position(&name, anchored);
                 }
             } else if self
                 .reported
@@ -520,13 +619,23 @@ impl Core {
                     .collect();
                 self.clipboard_offer(&paths, cut);
             }
+            Command::CopySelection { cut } => {
+                let paths = self.selection_paths();
+                if paths.is_empty() {
+                    // Silence, not an error dialog: a keybinding on an empty selection is
+                    // the user changing their mind, not something going wrong.
+                    tracing::debug!("copy with nothing selected");
+                    return;
+                }
+                self.clipboard_offer(&paths, cut);
+            }
             Command::IconSize { name, size } => {
                 self.icon_size_command(name.as_deref(), size.as_deref())
             }
             Command::Launch { name, action } => self.launch(&name, action.as_deref()),
             Command::MoveTo { name, at } => {
                 if self.items.contains_key(&name) {
-                    self.positions.set_position(&name, (at[0], at[1]), None);
+                    self.positions.set_position(&name, (at[0], at[1]));
                     if let Some(id) = self.win_ids.get(&name).copied() {
                         self.placed.remove(&id);
                     }
@@ -609,14 +718,10 @@ impl Core {
             return;
         };
         let debounce = std::time::Duration::from_millis(self.cfg.desktop.launch_debounce_ms.max(1));
-        match actions::launch(&item, &mut self.latches, debounce) {
-            Ok(true) => {
-                self.positions.record_launch(&launch_key(&item));
-                self.positions.mark_saved_now();
-                self.save_positions();
-            }
-            Ok(false) => {}
-            Err(e) => self.error(&e.to_string()),
+        // Nothing is recorded about the launch itself: a double-click used to rewrite the
+        // state file to bump a counter that only ever ordered the `apps` submenu.
+        if let Err(e) = actions::launch(&item, &mut self.latches, debounce) {
+            self.error(&e.to_string());
         }
     }
 
@@ -672,7 +777,7 @@ impl Core {
                 first.0 + col * self.grid.spacing[0],
                 first.1 - row * self.grid.spacing[1],
             );
-            self.positions.set_position(name.as_str(), point, None);
+            self.positions.set_position(name.as_str(), point);
         }
         self.placed.clear();
         self.save_positions();
@@ -799,11 +904,8 @@ impl Core {
                         .filter_map(|n| self.positions.position(n))
                         .collect();
                     let slot = self.grid.first_free_slot(self.camera, &taken);
-                    self.positions.set_position(
-                        &name,
-                        self.grid.slot_centre(self.camera, slot),
-                        None,
-                    );
+                    self.positions
+                        .set_position(&name, self.grid.slot_centre(self.camera, slot));
                 }
             }
         }
@@ -828,9 +930,9 @@ impl Core {
             .unwrap_or(false);
         let visibility = Visibility {
             clip: clip_ready,
+            selected: !self.selected.is_empty(),
             ..visibility
         };
-        let launches = |key: &str| self.positions.launch_count(key);
         let ctx = menu::BuildContext {
             spec: &self.cfg,
             i18n: &self.i18n,
@@ -838,7 +940,6 @@ impl Core {
             item,
             current_size: self.cfg.desktop.icon_size,
             client: self.client.as_ref(),
-            launches: &launches,
             desktop_dir: &self.paths.desktop_dir,
         };
         let (entries, problems) = menu::build(root, &ctx);
@@ -859,18 +960,77 @@ impl Core {
         if rendered.is_empty() {
             return;
         }
-        let model = rendered.menu.upcast_ref::<gtk4::gio::MenuModel>();
-        let surface = if self.cfg.menu.show_icons {
-            menus::popup_popover(&self.anchor, model, &rendered.actions)
-        } else {
-            menus::popup_free(&rendered)
-        };
+        let surface = menus::popup_free(&rendered);
+        let target = self.menu_target(root, name.as_deref(), screen);
+        self.menu_wanted = Some((surface.title().to_owned(), target));
         // The model and the action group must outlive this call; GTK holds the widgets, we
         // hold the `Rendered` that owns them.
         self._rendered.retain(|r| !r.is_empty());
         self._rendered.push(rendered);
         self.menus.push(surface);
-        let _ = screen; // the anchor is placed by the compositor, not by us
+    }
+
+    /// Where a menu should sit, in canvas units.
+    ///
+    /// An icon's menu goes at the icon, which the position store already knows. A canvas
+    /// menu goes where it was asked to go; with no coordinate asked, at the pointer — and
+    /// the pointer's canvas point comes from the compositor, because only the compositor
+    /// can turn a global screen position into a canvas one. Failing all of that, the camera
+    /// centre, which is where a menu is at least reachable.
+    fn menu_target(&self, root: Root, name: Option<&str>, screen: Option<[f64; 2]>) -> Point {
+        if root == Root::Icon {
+            if let Some(n) = name {
+                if let Some(p) = self.positions.position(n) {
+                    return (p.0, p.1);
+                }
+            }
+        }
+        if let Some([x, y]) = screen {
+            return (x.round() as i32, y.round() as i32);
+        }
+        if let Some(canvas) = self
+            .client
+            .as_ref()
+            .and_then(|c| c.cursor().ok())
+            .and_then(|c| c.canvas)
+        {
+            return (canvas.0.round() as i32, canvas.1.round() as i32);
+        }
+        (self.camera.0.round() as i32, self.camera.1.round() as i32)
+    }
+
+    /// Hand the open menu to the compositor to place. The window is only movable once it
+    /// is mapped, so this runs from the snapshot that first shows it, and stays pending —
+    /// never on a timer — until that snapshot arrives (§5.3).
+    fn place_menu(&mut self) {
+        let Some((title, centre)) = self.menu_wanted.clone() else {
+            return;
+        };
+        let (Some(client), Some(state)) = (self.client.clone(), self.snapshot.take()) else {
+            return;
+        };
+        let pid = std::process::id();
+        let Some(window) = Client::our_windows(&state, crate::ui::AppId::Menu.id(), pid)
+            .into_iter()
+            .find(|w| w.title == title)
+        else {
+            return;
+        };
+        match client.move_to(window.id, centre.0, centre.1) {
+            Ok(()) => {
+                // Focus is what lets Escape and typing reach it, and what the close-on-blur
+                // rule needs in order to mean anything.
+                if let Err(e) = client.focus(window.id) {
+                    tracing::debug!("focus menu: {e}");
+                }
+                self.menu_wanted = None;
+            }
+            Err(e) if matches!(Refusal::of(&e), Refusal::NotOnScreenYet) => {}
+            Err(e) => {
+                tracing::warn!("cannot place the menu at ({}, {}): {e}", centre.0, centre.1);
+                self.menu_wanted = None;
+            }
+        }
     }
 
     /// Everything a `%`-code can resolve to, from the snapshot the UI already holds — no
@@ -930,9 +1090,6 @@ impl Core {
                 Some(app) => {
                     if let Err(e) = app.launch_uris(&[], None::<&gtk4::gio::AppLaunchContext>) {
                         self.error(&format!("{id}: {e}"));
-                    } else {
-                        self.positions.record_launch(&id);
-                        self.save_positions();
                     }
                 }
                 None => self.error(&format!("{id} is not installed")),
@@ -1083,31 +1240,11 @@ impl Core {
             Builtin::Cut => self.clipboard_offer(&[path()], true),
             Builtin::Rename => {
                 let Some(name) = target else { return };
-                let weak = core_weak();
-                let named = name.clone();
-                dialogs::ask_text(
-                    &self.i18n.tr("rename", &[]),
-                    &self.i18n.tr("rename_prompt", &[]),
-                    &name,
-                    &self.i18n,
-                    move |typed| {
-                        if let Some(typed) = typed {
-                            let current = named.clone();
-                            with_core(&weak, move |core| core.rename(&current, &typed));
-                        }
-                    },
-                );
+                self.rename_one(&name);
             }
             Builtin::Trash => {
                 let Some(name) = target else { return };
-                if let Some(centre) = self.positions.position(&name) {
-                    self.scratch.insert(name.clone(), centre);
-                }
-                let item_path = path();
-                match actions::trash(&item_path) {
-                    Ok(()) => self.rescan(),
-                    Err(e) => self.error(&e.to_string()),
-                }
+                self.trash_one(&name);
             }
             Builtin::DeletePermanently => {
                 let Some(name) = target else { return };
@@ -1173,6 +1310,40 @@ impl Core {
         }
     }
 
+    /// Move one item to trash, remembering the cell it sat in so a restore can put it back.
+    /// Also what Delete does, once per selected item.
+    fn trash_one(&mut self, name: &str) {
+        let Some(item) = self.items.get(name).cloned() else {
+            return;
+        };
+        if let Some(centre) = self.positions.position(name) {
+            self.scratch.insert(name.to_string(), centre);
+        }
+        self.selected.remove(name);
+        match actions::trash(&item.path) {
+            Ok(()) => self.rescan(),
+            Err(e) => self.error(&e.to_string()),
+        }
+    }
+
+    /// Ask for a new name. Also what F2 does.
+    fn rename_one(&mut self, name: &str) {
+        let weak = core_weak();
+        let named = name.to_string();
+        dialogs::ask_text(
+            &self.i18n.tr("rename", &[]),
+            &self.i18n.tr("rename_prompt", &[]),
+            name,
+            &self.i18n,
+            move |typed| {
+                if let Some(typed) = typed {
+                    let current = named.clone();
+                    with_core(&weak, move |core| core.rename(&current, &typed));
+                }
+            },
+        );
+    }
+
     fn rename(&mut self, name: &str, typed: &str) {
         let Some(item) = self.items.get(name) else {
             return;
@@ -1182,14 +1353,13 @@ impl Core {
             Ok(to) => {
                 // The position belongs to the file, not to its name.
                 if let Some(centre) = self.positions.position(name) {
-                    let size = self.positions.size_of_window(name);
-                    self.positions.set_position(
-                        &to.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        centre,
-                        size,
-                    );
+                    let renamed = to
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if !renamed.is_empty() {
+                        self.positions.set_position(&renamed, centre);
+                    }
                     self.positions.forget(name);
                 }
                 self.latches.forget(&from);
@@ -1207,7 +1377,7 @@ impl Core {
                 let taken: HashSet<Point> = self.positions_all();
                 let slot = self.grid.first_free_slot(self.camera, &taken);
                 self.positions
-                    .set_position(&name, self.grid.slot_centre(self.camera, slot), None);
+                    .set_position(&name, self.grid.slot_centre(self.camera, slot));
                 self.save_positions();
             }
             self.place_all();
@@ -1229,6 +1399,7 @@ impl Core {
     fn update_status(&mut self) {
         self.status.set(serde_json::json!({
             "items": self.items.len(),
+            "selected": self.selected.len(),
             "hidden": self.hidden,
             "icon_size": self.cfg.desktop.icon_size.id(),
             "desktop_dir": self.paths.desktop_dir.to_string_lossy(),
@@ -1273,13 +1444,6 @@ fn open_with_choices(item: &DesktopItem) -> Vec<dialogs::AppChoice> {
     }
     let _ = file;
     rows
-}
-
-/// The key an application is counted under in `launches.json`.
-fn launch_key(item: &DesktopItem) -> String {
-    // A launcher is counted under its own file name on the desktop, which is the key the
-    // `apps` submenu reads back.
-    item.name.clone()
 }
 
 /// Start the desktop and run until the bus, a menu or the compositor asks us to stop.
@@ -1406,8 +1570,45 @@ pub fn run(_args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Resu
     Ok(())
 }
 
+/// The inclusive run of names from `anchor` to `target` in the order given — which is the
+/// order the icons were scanned in, and therefore the order the user reads them.
+///
+/// Empty when either name is missing, so a selection whose anchor has since been deleted
+/// falls back to selecting the clicked item alone rather than the whole desktop.
+fn range_between(order: &[String], anchor: &str, target: &str) -> Vec<String> {
+    let (Some(a), Some(b)) = (
+        order.iter().position(|n| n == anchor),
+        order.iter().position(|n| n == target),
+    ) else {
+        return Vec::new();
+    };
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    order[lo..=hi].to_vec()
+}
+
 #[cfg(test)]
 mod tests {
+    use super::range_between;
+
+    #[test]
+    fn shift_click_spans_the_icons_between_the_anchor_and_the_target() {
+        let order: Vec<String> = ["a.txt", "b.txt", "c.txt", "d.txt"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            range_between(&order, "a.txt", "c.txt"),
+            vec!["a.txt", "b.txt", "c.txt"]
+        );
+        assert_eq!(
+            range_between(&order, "d.txt", "b.txt"),
+            vec!["b.txt", "c.txt", "d.txt"],
+            "a selection dragged upwards is the same run of icons"
+        );
+        // An anchor that has been deleted selects nothing rather than everything.
+        assert!(range_between(&order, "gone.txt", "c.txt").is_empty());
+    }
+
     use super::answered_within;
     use std::time::{Duration, Instant};
 

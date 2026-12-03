@@ -75,9 +75,19 @@ pub enum Action {
     /// Paste the clipboard onto the desktop.
     Paste,
     /// Put items on the clipboard for a file manager.
-    Copy { names: Vec<String> },
+    Copy {
+        names: Vec<String>,
+        /// Copy what the desktop has selected instead of naming items. This is the form a
+        /// compositor keybinding wants, since only the desktop knows its selection.
+        #[arg(long)]
+        selected: bool,
+    },
     /// Cut items: a file manager will move rather than copy them.
-    Cut { names: Vec<String> },
+    Cut {
+        names: Vec<String>,
+        #[arg(long)]
+        selected: bool,
+    },
     /// Print or set the icon size preset; `all` applies to every item.
     IconSize {
         /// Item name, or `all` (the default).
@@ -185,7 +195,6 @@ impl Args {
                             "config": paths.config,
                             "desktop_dir": paths.desktop_dir,
                             "state": paths.state,
-                            "launches": paths.launches,
                         })
                     );
                 } else {
@@ -310,14 +319,29 @@ pub fn to_command(action: &Action) -> Result<Command> {
             screen: at.as_ref().map(|v| [v[0], v[1]]),
         },
         Action::Paste => Command::Paste,
-        Action::Copy { names } => Command::Copy {
-            names: names.clone(),
-            cut: false,
-        },
-        Action::Cut { names } => Command::Copy {
-            names: names.clone(),
-            cut: true,
-        },
+        // `--selected` asks the desktop to copy what it has selected; naming items and
+        // asking for the selection are different questions, and the flag answers the one
+        // a compositor keybinding is able to ask.
+        Action::Copy { names, selected } => {
+            if *selected {
+                Command::CopySelection { cut: false }
+            } else {
+                Command::Copy {
+                    names: names.clone(),
+                    cut: false,
+                }
+            }
+        }
+        Action::Cut { names, selected } => {
+            if *selected {
+                Command::CopySelection { cut: true }
+            } else {
+                Command::Copy {
+                    names: names.clone(),
+                    cut: true,
+                }
+            }
+        }
         Action::IconSize { name, size } => {
             // One bare argument that names a preset is the size for everything; a name
             // with nothing after it asks what that item's preset is.

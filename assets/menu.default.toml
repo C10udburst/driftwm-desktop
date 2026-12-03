@@ -32,7 +32,6 @@ show_icons = true
 categories = []              # empty means every category
 limit = 25
 show_icon = true
-recent = true                # order by the launch counters
 filter_key = true            # type-ahead, where the surface supports one
 
 # ---------------------------------------------------------------- desktop menu

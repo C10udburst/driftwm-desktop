@@ -13,45 +13,37 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
-use crate::model::grid::{Point, Size};
+use crate::model::grid::Point;
 use crate::model::size::IconSize;
 
 pub const VERSION: u32 = 2;
 
-/// One item's stored placement: frame centre plus, when we have seen it, the frame
-/// size, which is what makes top-edge grid alignment exact (§5.4).
+/// One item's stored placement: the frame centre, and nothing else.
+///
+/// The window's size used to be stored alongside it, for one reason — keeping the top
+/// edge still when an item's window changes height. That number is a measurement of the
+/// icon preset and the label text, it is recomputed on every layout pass anyway, and the
+/// last size we asked for is already in memory; persisting it only made the state file
+/// describe things the program can work out, and made every relayout a rewrite.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredItem {
     pub x: i32,
     pub y: i32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub w: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub h: Option<i32>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
 impl StoredItem {
-    pub fn new(point: Point, size: Option<Size>) -> Self {
+    pub fn new(point: Point) -> Self {
         Self {
             x: point.0,
             y: point.1,
-            w: size.map(|s| s.0),
-            h: size.map(|s| s.1),
             extra: Map::new(),
         }
     }
 
     pub fn point(&self) -> Point {
         (self.x, self.y)
-    }
-
-    pub fn size(&self) -> Option<Size> {
-        match (self.w, self.h) {
-            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
-            _ => None,
-        }
     }
 }
 
@@ -69,8 +61,6 @@ pub struct PositionStore {
     /// (`[desktop] show_hidden`), never state, so two machines sharing a state file
     /// can still differ.
     pub hidden_items: BTreeSet<String>,
-    /// `apps` submenu ranking (§9.5 `recent = true`).
-    pub launches: BTreeMap<String, u64>,
     pub saved_at: i64,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -85,7 +75,6 @@ impl Default for PositionStore {
             sizes: BTreeMap::new(),
             items: BTreeMap::new(),
             hidden_items: BTreeSet::new(),
-            launches: BTreeMap::new(),
             saved_at: 0,
             extra: Map::new(),
         }
@@ -134,7 +123,23 @@ impl PositionStore {
             path: path.to_path_buf(),
             source,
         })?;
-        Ok(Some(store))
+        Ok(Some(Self::strip_legacy(store)))
+    }
+
+    /// Drop the keys this build no longer has fields for.
+    ///
+    /// Unknown keys are kept on purpose, so that a state file written by a newer build
+    /// survives a downgrade — which also means a file written by an *older* build keeps
+    /// the fields this one deleted, and the flattened `extra` map would carry them straight
+    /// back out. Per-item `w`/`h` and the `launches` counters are measurements and tallies,
+    /// so they are the two things worth evicting rather than faithfully preserving.
+    fn strip_legacy(mut store: PositionStore) -> PositionStore {
+        store.extra.remove("launches");
+        for item in store.items.values_mut() {
+            item.extra.remove("w");
+            item.extra.remove("h");
+        }
+        store
     }
 
     /// Atomic: temp file in the same directory, then rename.
@@ -144,7 +149,9 @@ impl PositionStore {
             std::fs::create_dir_all(dir).map_err(|e| Error::io("create state dir", e))?;
         }
         let tmp = temp_path(path);
-        let json = serde_json::to_string_pretty(self).map_err(|source| Error::Json {
+        // Compact: this file is machine-readable state, not something to read over a
+        // shoulder, and pretty-printing it doubled its size for nothing.
+        let json = serde_json::to_string(self).map_err(|source| Error::Json {
             path: path.to_path_buf(),
             source,
         })?;
@@ -167,23 +174,14 @@ impl PositionStore {
         self.items.get(name).map(StoredItem::point)
     }
 
-    pub fn size_of_window(&self, name: &str) -> Option<Size> {
-        self.items.get(name).and_then(StoredItem::size)
-    }
-
-    pub fn set_position(&mut self, name: &str, point: Point, size: Option<Size>) {
+    pub fn set_position(&mut self, name: &str, point: Point) {
         match self.items.get_mut(name) {
             Some(item) => {
                 item.x = point.0;
                 item.y = point.1;
-                if let Some((w, h)) = size {
-                    item.w = Some(w);
-                    item.h = Some(h);
-                }
             }
             None => {
-                self.items
-                    .insert(name.to_string(), StoredItem::new(point, size));
+                self.items.insert(name.to_string(), StoredItem::new(point));
             }
         }
     }
@@ -219,14 +217,6 @@ impl PositionStore {
         } else {
             self.hidden_items.remove(name);
         }
-    }
-
-    pub fn record_launch(&mut self, key: &str) {
-        *self.launches.entry(key.to_string()).or_insert(0) += 1;
-    }
-
-    pub fn launch_count(&self, key: &str) -> u64 {
-        self.launches.get(key).copied().unwrap_or(0)
     }
 
     pub fn mark_saved_now(&mut self) {
@@ -303,32 +293,28 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_keeps_positions_sizes_and_hidden() {
+    fn round_trip_keeps_positions_icon_sizes_and_hidden() {
         let path = tmp("roundtrip");
         let mut s = PositionStore {
             desktop_dir: PathBuf::from("/home/me/Desktop"),
             default_size: IconSize::Lg,
             ..Default::default()
         };
-        s.set_position("report.pdf", (-280, 120), Some((96, 78)));
-        s.set_position("notes.txt", (0, 0), None);
+        s.set_position("report.pdf", (-280, 120));
+        s.set_position("notes.txt", (0, 0));
         s.set_icon_size("report.pdf", IconSize::Xl);
         s.set_icon_size("notes.txt", IconSize::Lg); // equal to default: not stored
         s.set_hidden("archive", true);
-        s.record_launch("firefox.desktop");
-        s.record_launch("firefox.desktop");
         s.mark_saved_now();
         s.save(&path).unwrap();
 
         let back = PositionStore::try_load(&path).unwrap().unwrap();
         assert_eq!(back, s);
         assert_eq!(back.position("report.pdf"), Some((-280, 120)));
-        assert_eq!(back.size_of_window("report.pdf"), Some((96, 78)));
         assert_eq!(back.icon_size("report.pdf"), IconSize::Xl);
         assert_eq!(back.icon_size("notes.txt"), IconSize::Lg);
         assert!(!back.sizes.contains_key("notes.txt"));
         assert!(back.is_hidden("archive"));
-        assert_eq!(back.launch_count("firefox.desktop"), 2);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -351,13 +337,25 @@ mod tests {
         )
         .unwrap();
         let mut s = PositionStore::try_load(&path).unwrap().unwrap();
-        s.set_position("b.txt", (5, 6), None);
+        s.set_position("b.txt", (5, 6));
         s.save(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["future_field"]["nested"], Value::Bool(true));
         assert_eq!(v["items"]["a.txt"]["monitor"], "DP-1");
         assert!(v["items"].get("b.txt").is_some());
+
+        // Measured sizes and launch tallies are the exception: kept by a newer build,
+        // evicted by this one, because the state file is where things we chose are, not
+        // where things we could work out are.
+        assert_eq!(v["items"]["a.txt"].get("w"), None);
+        assert_eq!(v["items"]["a.txt"].get("h"), None);
+        assert_eq!(v.get("launches"), None);
+        // And it is written without whitespace, because nobody reads it by eye.
+        assert!(
+            !text.contains("\n  \""),
+            "the state file must not be pretty-printed: {text}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -367,7 +365,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let mut s = PositionStore::default();
         for i in 0..50 {
-            s.set_position(&format!("f{i}"), (i, -i), Some((10, 10)));
+            s.set_position(&format!("f{i}"), (i, -i));
             s.save(&path).unwrap();
         }
         let dir = path.parent().unwrap();
@@ -388,7 +386,7 @@ mod tests {
     #[test]
     fn forget_clears_position_size_and_visibility() {
         let mut s = PositionStore::default();
-        s.set_position("a", (1, 1), None);
+        s.set_position("a", (1, 1));
         s.set_icon_size("a", IconSize::Xl);
         s.set_hidden("a", true);
         s.forget("a");

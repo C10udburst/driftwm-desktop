@@ -23,6 +23,8 @@ pub struct ItemView {
     pub icon: Option<String>,
     pub size: IconSize,
     pub hovered: bool,
+    /// Selected with Ctrl/Shift or a plain click; what Ctrl+C will copy.
+    pub selected: bool,
     /// Drag threshold in px, from `[desktop] drag_threshold_px`.
     pub drag_threshold_px: i32,
 }
@@ -30,10 +32,13 @@ pub struct ItemView {
 /// What the widgets tell the core. All of these arrive on the UI thread.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WidgetEvent {
-    /// Left click, `double` = the second press of a double click.
+    /// Left click. `double` is the second press of a double click; the modifiers say
+    /// whether this click replaces the selection, joins it, or extends it.
     Activated {
         name: String,
         double: bool,
+        ctrl: bool,
+        shift: bool,
     },
     /// Right click, with the pointer's screen position.
     ContextMenu {
@@ -52,31 +57,84 @@ pub enum WidgetEvent {
     DragExport {
         name: String,
     },
+    /// A keyboard shortcut pressed while one of our windows held focus. The action belongs
+    /// to the *selection*, not to the window that happened to be focused.
+    Shortcut {
+        name: String,
+        what: Shortcut,
+    },
 }
 
-const HOVER_CLASS: &str = "desktop-icon-hover";
+/// The keys an icon window claims for itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortcut {
+    Copy,
+    Cut,
+    Paste,
+    Trash,
+    Rename,
+    Deselect,
+    SelectAll,
+}
+
+/// Which shortcut a key press is, if any.
+///
+/// Letters go through `to_unicode` rather than a keyval table: Ctrl+c arrives lowercase and
+/// Ctrl+Shift+c arrives uppercase, and both mean copy. The bare keys are Delete, F2 and
+/// Escape on purpose — none of them is a letter, so claiming them costs an application
+/// nothing it wanted.
+pub fn shortcut_for(keyval: &gtk4::gdk::Key, state: gtk4::gdk::ModifierType) -> Option<Shortcut> {
+    use gtk4::gdk::{Key, ModifierType as M};
+    if state.contains(M::CONTROL_MASK) {
+        return match keyval.to_unicode().map(|c| c.to_ascii_lowercase()) {
+            Some('c') => Some(Shortcut::Copy),
+            Some('x') => Some(Shortcut::Cut),
+            Some('v') => Some(Shortcut::Paste),
+            Some('a') => Some(Shortcut::SelectAll),
+            _ => None,
+        };
+    }
+    if keyval == &Key::Delete {
+        Some(Shortcut::Trash)
+    } else if keyval == &Key::F2 {
+        Some(Shortcut::Rename)
+    } else if keyval == &Key::Escape {
+        Some(Shortcut::Deselect)
+    } else {
+        None
+    }
+}
+
 /// Marks the window as one of ours, so the transparency rule matches only icon surfaces
 /// and never a dialog or the menu window.
 pub const WINDOW_CLASS: &str = "desktop-icon-window";
+const HOVER_CLASS: &str = "desktop-icon-hover";
+const SELECTED_CLASS: &str = "desktop-icon-selected";
 
-/// The hover highlight, from the theme's own colours: `alpha(currentColor, …)` follows
-/// light and dark palettes without us shipping a colour.
 /// An icon window is an RGBA surface with nothing painted behind the glyph and its label:
 /// a desktop icon that carries its own rectangle is a hole cut in the wallpaper. GTK draws
 /// a window's background from CSS, so the rule that removes it has to outrank the theme's
-/// own opaque `window { background: … }` — which is why the transparency half is installed
-/// at `USER` priority while the hover tint stays a `FALLBACK` the theme may overrule.
-const CSS_TRANSPARENT: &str = r#"
+/// own opaque `window { background: … }`, hence `USER` priority.
+///
+/// Hover and selection live in this same rule set for a reason. They used to sit in a
+/// second provider at `FALLBACK` priority while the transparency rule above them matched
+/// `> *` unconditionally — so the rule that paints *nothing* was the higher-priority one,
+/// and no icon ever lit up under the pointer. Excluding the two classes is what lets them
+/// paint at all.
+///
+/// The colours are `alpha(currentColor, …)`, so a light or dark palette is followed without
+/// us shipping a colour of our own.
+const CSS: &str = r#"
 window.desktop-icon-window,
-window.desktop-icon-window > * {
+window.desktop-icon-window > *:not(.desktop-icon-hover):not(.desktop-icon-selected) {
   background: none;
   background-color: transparent;
 }
-"#;
-
-const CSS: &str = r#"
 .desktop-icon { padding: 2px 4px; border-radius: 8px; }
-.desktop-icon-hover { background: alpha(currentColor, 0.14); }
+.desktop-icon:hover,
+.desktop-icon-hover { background-color: alpha(currentColor, 0.16); }
+.desktop-icon-selected { background-color: alpha(currentColor, 0.3); }
+.desktop-icon-selected:hover { background-color: alpha(currentColor, 0.36); }
 .desktop-icon-label { color: inherit; }
 .desktop-icon-window.size-sm .desktop-icon-label { font-size: 85%; }
 .desktop-icon-window.size-md .desktop-icon-label { font-size: 100%; }
@@ -84,27 +142,21 @@ const CSS: &str = r#"
 .desktop-icon-window.size-xl .desktop-icon-label { font-size: 130%; }
 "#;
 
-/// Install our CSS once per process: transparency at `USER` priority because it is
-/// structural, the hover highlight at `FALLBACK` so the user's theme still wins on colour.
+/// Install our CSS once per process, at `USER` priority: the structural rules and the two
+/// highlights have to live in one ordered set, or rank alone decides between them and the
+/// highlight loses.
 pub fn install_css() {
     static DONE: std::sync::Once = std::sync::Once::new();
     DONE.call_once(|| {
         let Some(display) = gtk4::gdk::Display::default() else {
             return;
         };
-        let structure = gtk4::CssProvider::new();
-        structure.load_from_string(CSS_TRANSPARENT);
+        let provider = gtk4::CssProvider::new();
+        provider.load_from_string(CSS);
         gtk4::style_context_add_provider_for_display(
             &display,
-            &structure,
+            &provider,
             gtk4::STYLE_PROVIDER_PRIORITY_USER,
-        );
-        let ornament = gtk4::CssProvider::new();
-        ornament.load_from_string(CSS);
-        gtk4::style_context_add_provider_for_display(
-            &display,
-            &ornament,
-            gtk4::STYLE_PROVIDER_PRIORITY_FALLBACK,
         );
     });
 }
@@ -174,7 +226,8 @@ impl IconWindow {
             view: RefCell::new(view.clone()),
         };
         me.attach_gestures(on_event.clone(), &item.path);
-        me.attach_motion(on_event);
+        me.attach_motion(on_event.clone());
+        me.attach_keys(on_event);
         me.set_icon(view.icon.as_deref());
         me
     }
@@ -197,9 +250,12 @@ impl IconWindow {
                         screen: (ox + x as i32, oy + y as i32),
                     });
                 } else if button == 1 {
+                    let mods = held_modifiers(&g.current_event_state());
                     cb(WidgetEvent::Activated {
                         name: name.clone(),
                         double: n_press >= 2,
+                        ctrl: mods.iter().any(|m| m == "ctrl"),
+                        shift: mods.iter().any(|m| m == "shift"),
                     });
                 }
             });
@@ -270,6 +326,31 @@ impl IconWindow {
         self.window.add_controller(source);
     }
 
+    /// The shortcuts, on the icon window itself. Whether an icon window can hold focus at
+    /// all is the compositor's decision — a desktop widget may be left unfocused forever —
+    /// which is why the same three verbs are also reachable as `driftwm-desktop copy
+    /// --selected` and friends, for a binding in the compositor's own config.
+    fn attach_keys(&self, on_event: Rc<dyn Fn(WidgetEvent)>) {
+        let keys = gtk4::EventControllerKey::new();
+        {
+            let name = self.name.clone();
+            let cb = on_event.clone();
+            keys.connect_key_pressed(move |_c, keyval, _code, state| {
+                match shortcut_for(&keyval, state) {
+                    Some(what) => {
+                        cb(WidgetEvent::Shortcut {
+                            name: name.clone(),
+                            what,
+                        });
+                        gtk4::glib::Propagation::Stop
+                    }
+                    None => gtk4::glib::Propagation::Proceed,
+                }
+            });
+        }
+        self.window.add_controller(keys);
+    }
+
     fn attach_motion(&self, on_event: Rc<dyn Fn(WidgetEvent)>) {
         let motion = gtk4::EventControllerMotion::new();
         {
@@ -327,6 +408,7 @@ impl IconWindow {
             self.set_icon(view.icon.as_deref());
         }
         self.set_hovered(view.hovered);
+        self.set_selected(view.selected);
         *self.view.borrow_mut() = view.clone();
         self.queue_resize();
     }
@@ -348,6 +430,14 @@ impl IconWindow {
             self.box_.add_css_class(HOVER_CLASS);
         } else {
             self.box_.remove_css_class(HOVER_CLASS);
+        }
+    }
+
+    pub fn set_selected(&self, selected: bool) {
+        if selected {
+            self.box_.add_css_class(SELECTED_CLASS);
+        } else {
+            self.box_.remove_css_class(SELECTED_CLASS);
         }
     }
 
@@ -478,6 +568,24 @@ mod tests {
             uri.contains("a%20b.txt") || uri.contains("a b.txt"),
             "{uri}"
         );
+    }
+
+    #[test]
+    fn the_clipboard_pair_needs_ctrl_and_the_rest_are_bare_keys() {
+        use gtk4::gdk::{Key, ModifierType as M};
+        let press = |name: &str, m: M| shortcut_for(&Key::from_name(name).expect("a key name"), m);
+        assert_eq!(press("c", M::CONTROL_MASK), Some(Shortcut::Copy));
+        assert_eq!(press("C", M::CONTROL_MASK), Some(Shortcut::Copy));
+        assert_eq!(press("x", M::CONTROL_MASK), Some(Shortcut::Cut));
+        assert_eq!(press("v", M::CONTROL_MASK), Some(Shortcut::Paste));
+        assert_eq!(press("a", M::CONTROL_MASK), Some(Shortcut::SelectAll));
+        assert_eq!(press("Delete", M::empty()), Some(Shortcut::Trash));
+        assert_eq!(press("F2", M::empty()), Some(Shortcut::Rename));
+        assert_eq!(press("Escape", M::empty()), Some(Shortcut::Deselect));
+        // Unmodified letters are typing, and Return is nobody's shortcut.
+        assert_eq!(press("c", M::empty()), None);
+        assert_eq!(press("Return", M::empty()), None);
+        assert_eq!(press("Tab", M::empty()), None);
     }
 
     #[test]

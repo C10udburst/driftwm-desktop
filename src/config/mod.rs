@@ -25,8 +25,6 @@ pub struct Paths {
     pub state: PathBuf,
     /// The desktop directory whose contents become icons.
     pub desktop_dir: PathBuf,
-    /// Launch counters behind the `apps` submenu's `recent = true`.
-    pub launches: PathBuf,
 }
 
 impl Paths {
@@ -38,7 +36,6 @@ impl Paths {
             })?,
         };
         let state = state_file()?;
-        let launches = launches_file()?;
         let desktop_dir = match desktop_dir {
             Some(p) => p.to_path_buf(),
             None => xdg_desktop_dir(),
@@ -47,7 +44,6 @@ impl Paths {
             config,
             state,
             desktop_dir,
-            launches,
         })
     }
 }
@@ -101,10 +97,6 @@ fn state_home() -> Result<PathBuf> {
 
 pub fn state_file() -> Result<PathBuf> {
     Ok(state_home()?.join("driftwm-desktop.json"))
-}
-
-pub fn launches_file() -> Result<PathBuf> {
-    Ok(state_home()?.join("driftwm-desktop").join("launches.json"))
 }
 
 /// `$XDG_DESKTOP_DIR`, else `~/.config/user-dirs.dirs`, else `~/Desktop`.
@@ -254,8 +246,6 @@ pub struct AppsSettings {
     pub categories: Vec<String>,
     pub limit: usize,
     pub show_icon: bool,
-    /// Order by the launch counters in `launches.json`.
-    pub recent: bool,
     /// `PopoverMenu`'s type-ahead entry, when the surface supports one.
     pub filter_key: bool,
 }
@@ -266,7 +256,6 @@ impl Default for AppsSettings {
             categories: Vec::new(),
             limit: 25,
             show_icon: true,
-            recent: true,
             filter_key: true,
         }
     }

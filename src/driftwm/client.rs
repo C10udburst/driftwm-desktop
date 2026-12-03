@@ -290,7 +290,7 @@ fn warn_once(detail: &str) {
     if !WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             "driftwm sent a reply this build cannot parse ({detail}); the IPC protocol may \
-             have drifted — `driftwm-desktop doctor` re-checks"
+             have drifted — `driftwm-desktop status` shows what this process sees"
         );
     }
 }

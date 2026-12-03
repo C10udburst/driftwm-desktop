@@ -31,23 +31,17 @@ pub struct AppRow {
     pub id: String,
     pub name: String,
     pub icon: Option<String>,
-    pub launches: u64,
 }
 
-/// `recent = true` puts the most-launched first, then everything else alphabetically;
-/// `recent = false` is alphabetical alone. Ties break on name so the order is stable
-/// across opens.
-pub fn rank_rows(rows: Vec<AppRow>, recent: bool, limit: usize) -> Vec<AppRow> {
+/// Alphabetical, case-insensitively, deduplicated by app id, truncated to `limit`.
+///
+/// There used to be a `recent = true` mode that put the most-launched application first,
+/// which meant counting launches in the state file and rewriting that file on every
+/// double-click. The ordering was not worth a write per activation, and an alphabetical
+/// menu is findable by the one thing you already know about an application: its name.
+pub fn rank_rows(rows: Vec<AppRow>, limit: usize) -> Vec<AppRow> {
     let mut rows = rows;
-    rows.sort_by(|a, b| {
-        let count = b.launches.cmp(&a.launches);
-        let name = a.name.to_lowercase().cmp(&b.name.to_lowercase());
-        if recent {
-            count.then(name)
-        } else {
-            name
-        }
-    });
+    rows.sort_by_key(|r| r.name.to_lowercase());
     rows.dedup_by(|a, b| a.id == b.id);
     rows.truncate(limit);
     rows
@@ -78,10 +72,9 @@ fn apps(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
             id: id.clone(),
             name,
             icon: themed_icon_name(&app),
-            launches: (ctx.launches)(id.as_str()),
         });
     }
-    rank_rows(rows, settings.recent, settings.limit)
+    rank_rows(rows, settings.limit)
         .into_iter()
         .map(|r| MenuEntry {
             path: format!("dynamic.apps.{}", r.id),
@@ -113,7 +106,6 @@ fn open_with(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
             id,
             name: app.display_name().to_string(),
             icon: themed_icon_name(app),
-            launches: 0,
         });
     };
     if let Some(default) = gtk4::gio::AppInfo::default_for_type(mime, false) {
@@ -123,7 +115,7 @@ fn open_with(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
         push(&app);
     }
     let limit = ctx.spec.menu.apps.limit.max(1);
-    rank_rows(rows, false, limit)
+    rank_rows(rows, limit)
         .into_iter()
         .map(|r| MenuEntry {
             path: format!("dynamic.open_with.{}", r.id),
@@ -305,40 +297,35 @@ mod tests {
     use crate::ui::i18n::I18n;
     use std::path::{Path, PathBuf};
 
-    fn row(id: &str, name: &str, launches: u64) -> AppRow {
+    fn row(id: &str, name: &str) -> AppRow {
         AppRow {
             id: id.into(),
             name: name.into(),
             icon: None,
-            launches,
         }
     }
 
     #[test]
-    fn ranking_is_recent_then_name_and_truncated() {
+    fn ranking_is_case_insensitive_name_and_truncated() {
         let rows = vec![
-            row("z.desktop", "Zedit", 0),
-            row("f.desktop", "Firefox", 41),
-            row("a.desktop", "Alacritty", 7),
-            row("dups.desktop", "Firefox", 41),
+            row("z.desktop", "Zedit"),
+            row("f.desktop", "firefox"),
+            row("a.desktop", "Alacritty"),
+            row("dups.desktop", "Firefox"),
         ];
-        let ranked: Vec<String> = rank_rows(rows.clone(), true, 3)
+        let ranked: Vec<String> = rank_rows(rows.clone(), 3)
             .into_iter()
             .map(|r| r.id)
             .collect();
-        assert_eq!(ranked, vec!["f.desktop", "dups.desktop", "a.desktop"]);
-        let alpha: Vec<String> = rank_rows(rows, false, 10)
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
-        assert_eq!(alpha[0], "a.desktop", "recent = false is alphabetical");
+        assert_eq!(ranked, vec!["a.desktop", "f.desktop", "dups.desktop"]);
+        assert_eq!(rank_rows(rows, 2).len(), 2, "the limit is honoured");
     }
 
     #[test]
     fn ranking_ties_break_on_name_so_the_menu_does_not_reshuffle() {
-        let rows = vec![row("b", "Bravo", 3), row("a", "Alpha", 3)];
+        let rows = vec![row("b", "Bravo"), row("a", "Alpha")];
         for _ in 0..5 {
-            let ranked = rank_rows(rows.clone(), true, 10);
+            let ranked = rank_rows(rows.clone(), 10);
             assert_eq!(ranked[0].name, "Alpha");
         }
     }
@@ -347,7 +334,6 @@ mod tests {
         cfg: ConfigFile,
         i18n: I18n,
         dir: PathBuf,
-        counts: Box<dyn Fn(&str) -> u64>,
     }
 
     /// Every test gets its own desktop directory. They run in parallel and share one
@@ -372,7 +358,6 @@ mod tests {
                     .unwrap()
                     .as_nanos()
             )),
-            counts: Box::new(|_| 0),
         }
     }
 
@@ -385,7 +370,6 @@ mod tests {
                 item: None,
                 current_size: IconSize::Md,
                 client: None,
-                launches: &self.counts,
                 desktop_dir: &self.dir,
             }
         }

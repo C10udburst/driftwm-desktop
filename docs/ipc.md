@@ -85,6 +85,8 @@ running desktop or a bus.
 | `paste` | `{"command":"paste"}` |
 | `copy A B` | `{"command":"copy","args":{"names":["a.txt","b.txt"],"cut":false}}` |
 | `cut A` | `{"command":"copy","args":{"names":["a.txt"],"cut":true}}` |
+| `copy --selected` | `{"command":"copy_selection","args":{"cut":false}}` |
+| `cut --selected` | `{"command":"copy_selection","args":{"cut":true}}` |
 | `icon-size lg` | `{"command":"icon_size","args":{"size":"lg"}}` |
 | `icon-size notes.txt lg` | `{"command":"icon_size","args":{"name":"notes.txt","size":"lg"}}` |
 | `icon-size notes.txt` | `{"command":"icon_size","args":{"name":"notes.txt"}}` — ask, don't set |
@@ -131,6 +133,31 @@ $ gdbus call --session --dest org.driftwm.Desktop \
 | 1 | an error the user has to read (bad config, missing item, an already-running instance) |
 | 3 | nobody owns the bus name, or there is no session bus — the hint says to start it |
 
+## The keyboard
+
+An icon window claims these keys itself, on the window — they are not compositor
+bindings, and nothing is forwarded:
+
+| Key | Does |
+| --- | --- |
+| click | select this icon alone |
+| Ctrl+click | add or remove this icon from the selection |
+| Shift+click | select the run of icons from the last clicked one to this one |
+| Ctrl+A | select every icon |
+| Ctrl+C / Ctrl+X | copy / cut the selection (`text/uri-list` plus the GNOME cut flag) |
+| Ctrl+V | paste at… well, onto the desktop directory |
+| Delete | to trash, one per selected item |
+| F2 | rename the first selected item |
+| Escape | clear the selection |
+
+Whether any of this reaches the desktop is the compositor's decision, not ours: these
+windows are desktop widgets, and giving a desktop widget keyboard focus is something
+driftwm may decline to do forever. The clipboard verbs therefore have a second door —
+`driftwm-desktop copy --selected` — which asks the running desktop to copy *its*
+selection and can be driven from anywhere, including a driftwm keybinding. Binding
+`Ctrl+c` globally is not recommended: it would be taken from every terminal on the
+machine. `SUPER+c` is the sane form of the same idea.
+
 ## From driftwm
 
 Menu entries can be commands (§9.4), so a driftwm binding drives the desktop with no plugin:
@@ -163,3 +190,9 @@ exec = "driftwm-desktop launch firefox.desktop"
   subscribes to driftwm itself (NDJSON on `$XDG_RUNTIME_DIR/driftwm/ipc-$WAYLAND_DISPLAY.sock`);
   that stream is consumed, not mirrored. A second fan-out for clients is not implemented.
 * **No NDJSON socket of our own** (plan M8). The CLI-over-D-Bus path covers every command.
+* **No `doctor`.** The plan's tenth section asks for a verb that asserts the three app ids
+  against `driftwm msg state`, checks the socket, the config, the widget rule and a few
+  optional binaries. It is not written. Until it is, `status` answers what the running
+  desktop sees, `config-check` what the config parses to, and `config-path --json` which
+  directories the desktop will read — which between them cover most of what `doctor` was
+  for, minus the assertions about what the compositor actually did with our app ids.

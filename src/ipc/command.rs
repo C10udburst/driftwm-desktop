@@ -52,6 +52,13 @@ pub enum Command {
         names: Vec<String>,
         cut: bool,
     },
+    /// Put whatever the desktop currently has selected on the clipboard. This is the verb
+    /// a compositor keybinding reaches for: the selection lives inside the desktop, so a
+    /// key pressed anywhere can only be forwarded as "copy what is selected", never as a
+    /// list of names.
+    CopySelection {
+        cut: bool,
+    },
     /// Set the preset for one item, or for every item when `name` is absent. Reading it
     /// back is what `--json` prints.
     IconSize {
@@ -110,6 +117,9 @@ impl Command {
             Command::Copy { names, cut } => {
                 format!("{} {}", if *cut { "cut" } else { "copy" }, names.join(" "))
             }
+            Command::CopySelection { cut } => {
+                format!("{} <selection>", if *cut { "cut" } else { "copy" })
+            }
             Command::IconSize { name, size } => match (name, size) {
                 (None, Some(s)) => format!("icon-size {s}"),
                 (Some(n), Some(s)) => format!("icon-size {n} {s}"),
@@ -149,6 +159,7 @@ mod tests {
                 screen: Some([10.0, -20.0]),
             },
             Command::Paste,
+            Command::CopySelection { cut: true },
             Command::Copy {
                 names: vec!["a".into(), "b".into()],
                 cut: true,

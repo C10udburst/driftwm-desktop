@@ -1,66 +1,66 @@
-//! Menu surfaces (§D7): a `gtk::PopoverMenu` anchored to a widget, and the
-//! `driftwm.desktop.menu` free-window fallback that the same `Vec<MenuEntry>` can drop
-//! into. The model comes from `menu::render`; nothing here knows what the rows mean.
+//! Menu surfaces (§D7): one real window under `driftwm.desktop.menu`, one row per entry.
+//!
+//! There was a second surface here, a `gtk::PopoverMenu` anchored to a 1×1 helper window,
+//! and the plan made the choice between them a spike: *"confirm the anchored popover is
+//! placed where the cursor was (not at 0,0)"*. It is not, and worse than not-placed — on
+//! driftwm a GTK popover is an `xdg_popup` whose parent is a widget surface, and the
+//! compositor's response to our popups was
+//!
+//! ```text
+//! INFO  driftwm::handlers::xdg_shell: New popup surface
+//! INFO  driftwm::handlers::xdg_shell: Popup grab requested
+//! ERROR smithay::wayland::shell::xdg: surface missing from known popups
+//! ```
+//!
+//! for every attempt, with nothing ever drawn. The helper window mapped at `0x0` — the
+//! `state` reply said so while the menu command reported `sent: menu` — so there was no
+//! surface for a popover to hang off of, and no position to hang it at either: a Wayland
+//! client cannot place a popup at a canvas point, only relative to its own surface.
+//!
+//! Which leaves the shell the plan already specified as the fallback: a window under its
+//! own app id, placed by the *compositor* where the core asks. The model is unchanged —
+//! `menu::render` still builds it, and nothing here knows what the rows mean.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gtk4::prelude::*;
 
 use crate::menu::render::{Rendered, Row, GROUP};
 use crate::ui::{AppId, AppIdGuard};
 
-/// A menu that is open. Keep it alive until it closes; dropping the last reference does
-/// not pop it down, so the core holds it in a `Vec` keyed by nothing in particular.
-pub enum MenuSurface {
-    Popover {
-        popover: gtk4::PopoverMenu,
-        /// The widget the popover is anchored to; a canvas menu anchors to the 1×1
-        /// helper surface, an icon menu to the icon window itself.
-        anchor: gtk4::Widget,
-    },
-    Free {
-        window: gtk4::Window,
-    },
+/// Menu windows are titled `driftwm-desktop-menu-N` so the core can find *this* menu in a
+/// snapshot — window ids are not durable and two opens must not be confused for each other.
+pub const MENU_TITLE_PREFIX: &str = "driftwm-desktop-menu";
+static MENU_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// A title no previous menu used.
+pub fn menu_title() -> String {
+    format!(
+        "{MENU_TITLE_PREFIX}-{}",
+        MENU_NONCE.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
+/// A menu that is open: one window, kept alive until it closes.
+pub struct MenuSurface {
+    window: gtk4::Window,
+    title: String,
 }
 
 impl MenuSurface {
     pub fn close(&self) {
-        match self {
-            MenuSurface::Popover { popover, .. } => popover.popdown(),
-            MenuSurface::Free { window } => window.close(),
-        }
+        self.window.close();
     }
 
     pub fn is_visible(&self) -> bool {
-        match self {
-            MenuSurface::Popover { popover, .. } => popover.is_visible(),
-            MenuSurface::Free { window } => window.is_visible(),
-        }
+        self.window.is_visible()
     }
-}
 
-/// Open a popover at `anchor`, resolving `desk.*` actions from `group`.
-///
-/// On Wayland a `GtkPopover` is an `xdg_popup`, which driftwm tracks for dismissal
-/// (`handlers/xdg_shell.rs:691`), and `autohide(true)` gives Escape, focus-out and
-/// click-away for free — no seat grab of ours involved.
-pub fn popup_popover(
-    anchor: &impl IsA<gtk4::Widget>,
-    model: &gtk4::gio::MenuModel,
-    group: &impl IsA<gtk4::gio::ActionGroup>,
-) -> MenuSurface {
-    anchor.insert_action_group(GROUP, Some(group.as_ref()));
-    let popover = gtk4::PopoverMenu::from_model(Some(model));
-    popover.set_autohide(true);
-    popover.set_parent(anchor.upcast_ref::<gtk4::Widget>());
-    // A submenu that would open off-screen is flipped by GTK itself; asking for the
-    // space we would like is what makes that decision correct.
-    popover.set_has_arrow(false);
-    popover.popup();
-    MenuSurface::Popover {
-        popover,
-        anchor: anchor.upcast_ref::<gtk4::Widget>().clone(),
+    /// The compositor's handle for finding this menu in a snapshot.
+    pub fn title(&self) -> &str {
+        &self.title
     }
 }
 
@@ -73,9 +73,11 @@ pub fn popup_popover(
 /// section), so a surface laying its own rows out must be fed the row tree `render`
 /// built while it still had the entries in hand.
 pub fn popup_free(rendered: &Rendered) -> MenuSurface {
+    let title = menu_title();
     let window = gtk4::Window::builder()
-        .title("driftwm-desktop")
+        .title(&title)
         .decorated(false)
+        .resizable(false)
         .build();
     let group = rendered.actions.clone();
     window.insert_action_group(GROUP, Some(&group));
@@ -149,38 +151,29 @@ pub fn popup_free(rendered: &Rendered) -> MenuSurface {
     }
     window.add_controller(key);
 
+    // A menu the person has walked away from is a menu that should be gone. GTK4 has no
+    // blur event on Wayland, but `is-active` flips when the compositor moves focus, which
+    // is the same fact — and it is only trusted after the window has been active once, so
+    // a compositor that maps the menu without focusing it does not close it instantly.
+    let was_active = Rc::new(Cell::new(false));
+    window.connect_is_active_notify(move |w| {
+        if w.is_active() {
+            was_active.set(true);
+        } else if was_active.get() {
+            w.close();
+        }
+    });
+
     let win = window.clone();
     AppIdGuard::with(AppId::Menu.id(), || {
         gtk4::prelude::WidgetExt::realize(&win);
         win.present();
     });
-    MenuSurface::Free { window }
+    MenuSurface { window, title }
 }
 
-/// The 1×1 helper surface a canvas menu anchors to. It is an icon-app-id window, so it
-/// is a movable widget and driftwm can park it at the requested canvas point — which is
-/// the only way to place anything on a Wayland canvas at all.
-pub fn make_anchor() -> gtk4::Window {
-    let window = gtk4::Window::builder()
-        // The core resolves this window's driftwm id from the snapshot by title.
-        .title(crate::app::MENU_ANCHOR_TITLE)
-        .decorated(false)
-        .resizable(false)
-        .build();
-    let area = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    window.set_child(Some(&area));
-    window.set_size_request(1, 1);
-    window.set_opacity(0.0);
-    let w = window.clone();
-    AppIdGuard::with(AppId::Icon.id(), || {
-        gtk4::prelude::WidgetExt::realize(&w);
-        w.present();
-    });
-    window
-}
-
-/// A surface that closes itself when it loses its anchor or is popped down, so the core
-/// is not left holding dead menus.
+/// The menus the core has opened, so they can be popped down together and dead ones
+/// forgotten.
 #[derive(Default)]
 pub struct OpenMenus(Rc<RefCell<Vec<MenuSurface>>>);
 
@@ -212,8 +205,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_anchor_title_is_the_name_the_core_resolves() {
-        assert_eq!(crate::app::MENU_ANCHOR_TITLE, "driftwm-desktop-menu-anchor");
+    fn every_menu_window_gets_a_title_of_its_own() {
+        // Placement looks the menu up by title, so two opens must not answer to the same
+        // name — the second menu would otherwise be placed at the first one's point.
+        assert_ne!(menu_title(), menu_title());
+        assert!(menu_title().starts_with(MENU_TITLE_PREFIX));
     }
 
     #[test]

@@ -128,7 +128,6 @@ pub struct BuildContext<'a> {
     /// Live sources for `bookmarks` and the launch counters; `None` when the compositor
     /// is unreachable, which yields an empty submenu rather than a failed one.
     pub client: Option<&'a crate::driftwm::client::Client>,
-    pub launches: &'a dyn Fn(&str) -> u64,
     /// The desktop directory, for `desktop_subdirs`, `open_in` and `%desktop`.
     pub desktop_dir: &'a Path,
 }
@@ -447,7 +446,6 @@ mod tests {
             item: None,
             current_size: IconSize::Md,
             client: None,
-            launches: &|_| 0,
             desktop_dir: Path::new("/tmp"),
         }
     }
