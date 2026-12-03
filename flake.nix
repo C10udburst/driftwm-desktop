@@ -139,11 +139,6 @@
 
           config = mkIf cfg.enable {
             environment.systemPackages = [ cfg.package ];
-
-            # driftwm owns its own config; we only note the rule icons need.
-            warnings = [
-              "driftwm-desktop: for draggable icons add `widget = \"movable\"` to the [[window_rules]] entry with app_id = \"driftwm.desktop\" in your driftwm config."
-            ];
           };
         };
     };

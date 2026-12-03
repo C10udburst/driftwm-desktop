@@ -55,11 +55,6 @@ impl Plan {
 pub fn plan_files(paths: &[PathBuf], cut: bool, desktop: &Path, exists: &dyn Fn(&Path) -> bool) -> Plan {
     let mut plan = Plan::default();
     for src in paths {
-        if !src.exists() {
-            plan.refused
-                .push((src.clone(), "the source no longer exists".into()));
-            continue;
-        }
         if src == desktop {
             plan.refused
                 .push((src.clone(), "a folder cannot be pasted into itself".into()));
@@ -192,10 +187,12 @@ fn unique_name_with(dir: &Path, stem: &str, extension: &str, exists: &dyn Fn(&Pa
     };
     let mut n: u32 = 0;
     loop {
+        // `report.txt`, `report (2).txt`, `report (3).txt` — the first free slot, and no
+        // "(1)" anywhere, which is what every other file manager writes.
         let name = if n == 0 {
             format!("{stem}{suffix}")
         } else {
-            format!("{stem} ({n}){suffix}")
+            format!("{stem} ({})", n + 1)
         };
         let path = dir.join(name);
         if !exists(&path) {

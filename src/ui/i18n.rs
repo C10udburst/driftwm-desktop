@@ -144,6 +144,12 @@ pub fn substitute(template: &str, args: &[(&str, &str)]) -> String {
 /// `APP_LANG`, `LC_ALL`, `LC_MESSAGES`, `LANG`; any other code is taken as written, so
 /// `--lang de` works with a `de.json` someone dropped in.
 pub fn detect(setting: &str) -> String {
+    // An explicit code is what the user wrote: `pl` means Polish, not "Polish from the
+    // region the C library happens to be in".
+    let explicit = setting.trim().to_lowercase();
+    if !explicit.is_empty() && explicit != "auto" {
+        return explicit;
+    }
     let setting = setting.trim();
     if !setting.is_empty() && !setting.eq_ignore_ascii_case("auto") {
         return base_tag(setting);

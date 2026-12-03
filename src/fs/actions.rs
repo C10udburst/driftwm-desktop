@@ -186,13 +186,13 @@ pub fn unique_name(dir: &Path, stem: &str, extension: &str) -> PathBuf {
     } else {
         format!(".{}", extension.trim_start_matches('.'))
     };
-    let candidate = |n: Option<u32>| match n {
-        None => format!("{stem}{suffix}"),
-        Some(n) => format!("{stem} ({n}){suffix}"),
+    let candidate = |n: u32| match n {
+        0 => format!("{stem}{suffix}"),
+        n => format!("{stem} ({n}){suffix}"),
     };
-    let mut n: u32 = 1;
+    let mut n: u32 = 0;
     loop {
-        let name = candidate(if n == 1 { None } else { Some(n - 1) });
+        let name = candidate(n);
         let path = dir.join(name);
         if !path.exists() {
             return path;
