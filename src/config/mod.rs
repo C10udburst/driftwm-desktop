@@ -176,8 +176,14 @@ pub struct DesktopSettings {
     pub show_hidden: bool,
     /// Last resort for `open_terminal_here` after the portal and `$TERMINAL`.
     pub terminal: String,
-    /// `[desktop] icon_theme` overrides the system theme for icon lookup.
+    /// `[desktop] icon_theme` overrides the system theme for icon lookup. Empty follows
+    /// the system — and `ui::theme` is what reads the system, since GTK 4 cannot.
     pub icon_theme: String,
+    /// Widget theme to name to GTK. Must ship `gtk-4.0/gtk.css` to be used at all.
+    pub gtk_theme: String,
+    /// Force the dark variant. `None` follows the system, which means the GTK settings
+    /// file, KDE's colour scheme and finally the desktop portal.
+    pub prefer_dark: Option<bool>,
 }
 
 impl Default for DesktopSettings {
@@ -192,6 +198,8 @@ impl Default for DesktopSettings {
             show_hidden: false,
             terminal: String::new(),
             icon_theme: String::new(),
+            gtk_theme: String::new(),
+            prefer_dark: None,
         }
     }
 }
