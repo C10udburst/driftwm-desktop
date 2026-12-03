@@ -285,7 +285,10 @@ fn theme_spellings(name: &str) -> Vec<String> {
             out.push(c);
         }
     };
-    let words: Vec<&str> = name.split(['-', '_', ' ']).filter(|w| !w.is_empty()).collect();
+    let words: Vec<&str> = name
+        .split(['-', '_', ' '])
+        .filter(|w| !w.is_empty())
+        .collect();
     let cap = |w: &str| {
         let mut c = w.to_string();
         if let Some(first) = c.get_mut(0..1) {
@@ -353,8 +356,8 @@ fn dark_choice(
             return Some(Choice::new(on, c.from));
         }
     }
-    if let Some(c) = from_files(kde, "KDE", "ColorScheme")
-        .or_else(|| from_files(kde, "General", "ColorScheme"))
+    if let Some(c) =
+        from_files(kde, "KDE", "ColorScheme").or_else(|| from_files(kde, "General", "ColorScheme"))
     {
         return Some(Choice::new(
             name_says_dark(&c.value),
@@ -510,8 +513,14 @@ Theme=breeze-dark
 [Details]
 Theme=nope
 "#;
-        assert_eq!(ini_value(text, "Icons", "Theme").as_deref(), Some("breeze-dark"));
-        assert_eq!(ini_value(text, "General", "font").as_deref(), Some("Noto Sans 10"));
+        assert_eq!(
+            ini_value(text, "Icons", "Theme").as_deref(),
+            Some("breeze-dark")
+        );
+        assert_eq!(
+            ini_value(text, "General", "font").as_deref(),
+            Some("Noto Sans 10")
+        );
         assert_eq!(ini_value(text, "Details", "Theme").as_deref(), Some("nope"));
         assert_eq!(ini_value(text, "Icons", "Font"), None);
     }
@@ -563,11 +572,7 @@ Theme=nope
         let hit = first_installed(cands, |n| n == "breeze").unwrap();
         assert_eq!(hit.value, "breeze");
         assert_eq!(hit.from, "kdeglobals");
-        assert!(first_installed(
-            [Choice::new("ghost".to_string(), "config")],
-            |_| false
-        )
-        .is_none());
+        assert!(first_installed([Choice::new("ghost".to_string(), "config")], |_| false).is_none());
     }
 
     #[test]

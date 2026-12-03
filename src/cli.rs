@@ -117,6 +117,11 @@ pub enum Action {
     ConfigPath,
     /// Print what the running desktop says about itself.
     Status,
+    /// Assert what the desktop needs and say what to fix (§10): the directory, the config,
+    /// the state file, the compositor, whether the widget rule fired, whether an instance
+    /// is up, the portals and binaries that change behaviour, and the language.
+    /// Exits non-zero when a check fails.
+    Doctor,
     /// Print a shell completion script and exit.
     Completions { shell: ShellArg },
 }
@@ -154,6 +159,9 @@ pub enum Invocation {
     },
     /// Already answered on stdout; exit successfully.
     Handled,
+    /// Already answered on stdout, with an exit code of its own — a report worth gating on
+    /// is not an error, and `Err` would print a second line saying the same thing.
+    HandledExit(i32),
 }
 
 impl Args {
@@ -215,6 +223,25 @@ impl Args {
                 } else {
                     Ok(Invocation::Handled)
                 }
+            }
+            Action::Doctor => {
+                let report = crate::doctor::run(&paths);
+                if self.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report.json())
+                            .map_err(|e| Error::other(format!("doctor: {e}")))?
+                    );
+                } else {
+                    print!("{}", report.text());
+                }
+                // Warnings do not fail it: a machine with no terminal installed is not a
+                // machine whose desktop is broken.
+                Ok(Invocation::HandledExit(if report.failures() > 0 {
+                    1
+                } else {
+                    0
+                }))
             }
             Action::Completions { shell } => {
                 use clap::CommandFactory;
@@ -369,6 +396,9 @@ pub fn to_command(action: &Action) -> Result<Command> {
             return Err(Error::other("this verb answers itself"))
         }
         Action::Status => return Err(Error::other("status reads the bus directly")),
+        // Nothing to forward: `doctor` asks the machine, not the running desktop, and it is
+        // worth running precisely when nothing owns the bus name.
+        Action::Doctor => return Err(Error::other("doctor reads the machine directly")),
     })
 }
 

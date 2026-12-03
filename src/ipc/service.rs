@@ -168,7 +168,13 @@ pub fn remote_status() -> Result<Value> {
 /// machine where no desktop is running. Asking the bus daemon itself is the only answer that
 /// means anything; getting this wrong turns the single-instance lock into a refusal to start.
 async fn name_taken(conn: &zbus::Connection) -> bool {
-    let Ok(name) = zbus::names::BusName::try_from(BUS_NAME) else {
+    name_taken_for(conn, BUS_NAME).await
+}
+
+/// The same question for any bus name — `doctor` asks it about the portal and about
+/// `FileManager1`, because both change what the desktop does and nothing else reports it.
+async fn name_taken_for(conn: &zbus::Connection, wanted: &str) -> bool {
+    let Ok(name) = zbus::names::BusName::try_from(wanted) else {
         return false;
     };
     match zbus::fdo::DBusProxy::new(conn).await {
@@ -178,6 +184,19 @@ async fn name_taken(conn: &zbus::Connection) -> bool {
             false
         }
     }
+}
+
+/// Does anything on the session bus own `name`? Bounded by the caller — see
+/// [`crate::probe`] — because a bus that is up and silent is a real state, not a bug in
+/// this function.
+pub fn bus_name_taken(name: &str) -> bool {
+    let name = name.to_string();
+    zbus::block_on(async move {
+        match zbus::Connection::session().await {
+            Ok(conn) => name_taken_for(&conn, &name).await,
+            Err(_) => false,
+        }
+    })
 }
 
 /// Is a desktop already running? Used by the CLI to decide between forwarding and

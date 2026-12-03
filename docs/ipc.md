@@ -133,6 +133,48 @@ $ gdbus call --session --dest org.driftwm.Desktop \
 | 1 | an error the user has to read (bad config, missing item, an already-running instance) |
 | 3 | nobody owns the bus name, or there is no session bus — the hint says to start it |
 
+## Diagnostics
+
+Three verbs read the machine instead of asking the desktop, so all three work when nothing
+is running — which is when they matter:
+
+| Verb | Reads | Exits |
+| --- | --- | --- |
+| `config-path [--json]` | which config, state file and desktop directory will be used | 0 |
+| `config-check [--json]` | whether the config parses, and every row it would drop | 1 on a problem |
+| `doctor [--json]` | the list below | 1 on a failure |
+
+`doctor` asserts nine things, each with the remedy in the same line:
+
+```console
+$ driftwm-desktop doctor
+FAIL  desktop-dir    /home/me/Desktop cannot be read (No such file or directory) — create it,
+                     or point --desktop-dir and XDG_DESKTOP_DIR at the directory that is your desktop
+ok    state          no state file at ~/.local/state/driftwm-desktop.json; the grid decides
+ok    config         ~/.config/driftwm-desktop/config.toml does not exist; built-in menus in use
+warn  compositor     no driftwm session: WAYLAND_DISPLAY is not set and DRIFTWM_SOCKET overrides nothing
+warn  widget-rule    no compositor socket to ask
+warn  instance       nothing owns org.driftwm.Desktop — start it with a bare `driftwm-desktop`
+warn  bus-services   no portal and no FileManager1: Open With uses the built-in chooser
+warn  terminal       none of xdg-terminal-exec, foot is on PATH — set `[desktop] terminal`
+ok    language       "pl_PL.UTF-8" → speaking pl (en, pl)
+
+9 check(s), 5 warning(s), 1 failure(s)
+```
+
+Only a `FAIL` makes the exit non-zero. A warning is a machine that will still work — no
+terminal installed costs one menu row, not the session.
+
+The `widget-rule` line is the one worth having: it reads the compositor's own window list
+and asserts that every `driftwm.desktop` window is a widget and that nothing under
+`driftwm.desktop.dialog` or `driftwm.desktop.menu` is. That is the fact which decides
+whether icons sit on the canvas or arrive as ordinary floating windows, and it is a fact
+about the running session that no config file can confirm.
+
+Every question `doctor` asks outside the process goes through `crate::probe`, with a
+deadline of 1.2 s each: a session bus that is up and silent costs it a warning and a
+second, not a Ctrl-C.
+
 ## The keyboard
 
 An icon window claims these keys itself, on the window — they are not compositor
@@ -190,9 +232,4 @@ exec = "driftwm-desktop launch firefox.desktop"
   subscribes to driftwm itself (NDJSON on `$XDG_RUNTIME_DIR/driftwm/ipc-$WAYLAND_DISPLAY.sock`);
   that stream is consumed, not mirrored. A second fan-out for clients is not implemented.
 * **No NDJSON socket of our own** (plan M8). The CLI-over-D-Bus path covers every command.
-* **No `doctor`.** The plan's tenth section asks for a verb that asserts the three app ids
-  against `driftwm msg state`, checks the socket, the config, the widget rule and a few
-  optional binaries. It is not written. Until it is, `status` answers what the running
-  desktop sees, `config-check` what the config parses to, and `config-path --json` which
-  directories the desktop will read — which between them cover most of what `doctor` was
-  for, minus the assertions about what the compositor actually did with our app ids.
+

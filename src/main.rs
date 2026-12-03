@@ -31,6 +31,7 @@ fn real_main() -> Result<i32> {
             Ok(0)
         }
         Invocation::Handled => Ok(0),
+        Invocation::HandledExit(code) => Ok(code),
     }
 }
 

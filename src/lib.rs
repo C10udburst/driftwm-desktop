@@ -9,12 +9,14 @@
 pub mod app;
 pub mod cli;
 pub mod config;
+pub mod doctor;
 pub mod driftwm;
 pub mod error;
 pub mod fs;
 pub mod ipc;
 pub mod menu;
 pub mod model;
+pub mod probe;
 pub mod ui;
 
 pub use error::{Error, Result};

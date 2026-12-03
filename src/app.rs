@@ -1459,30 +1459,15 @@ fn open_with_choices(item: &DesktopItem) -> Vec<dialogs::AppChoice> {
     rows
 }
 
-/// Start the desktop and run until the bus, a menu or the compositor asks us to stop.
 /// Is another desktop already on the bus? Asked on a worker thread with a deadline: the
 /// bus name is the lock that keeps two daemons from drawing the same canvas twice, but a
 /// session bus that is up and not answering must never be able to stop a desktop starting.
 /// So a silent bus answers "no", and this instance carries on without the lock.
 fn already_running() -> bool {
-    answered_within(
+    crate::probe::yes_within(
         std::time::Duration::from_millis(1500),
         crate::ipc::service::instance_up,
     )
-}
-
-/// Run a question on a worker thread and stop waiting for it at `budget`. The answer on
-/// timeout is `false`: every caller here asks permission to do the useful thing, so a
-/// question nobody answers must not become a reason to do nothing.
-fn answered_within(
-    budget: std::time::Duration,
-    question: impl FnOnce() -> bool + Send + 'static,
-) -> bool {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(question());
-    });
-    rx.recv_timeout(budget).unwrap_or(false)
 }
 
 /// Hand `[desktop]`'s theme knobs and everything the session records to GTK, and log
@@ -1496,6 +1481,7 @@ fn apply_look(cfg: &ConfigFile) {
     ui::theme::apply(&look);
 }
 
+/// Start the desktop and run until the bus, a menu or the compositor asks us to stop.
 pub fn run(_args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Result<()> {
     // Before a single window: the first daemon owns the bus name, and a second one would
     // spend its life fighting it over every position.
@@ -1634,32 +1620,5 @@ mod tests {
         );
         // An anchor that has been deleted selects nothing rather than everything.
         assert!(range_between(&order, "gone.txt", "c.txt").is_empty());
-    }
-
-    use super::answered_within;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn a_answer_is_heard() {
-        assert!(answered_within(Duration::from_secs(5), || true));
-        assert!(!answered_within(Duration::from_secs(5), || false));
-    }
-
-    #[test]
-    fn a_question_nobody_answers_is_answered_no() {
-        // The bus could be up and deaf; that is not a reason a desktop cannot start, and
-        // it is certainly not a reason to sit here forever. This is the property that a
-        // wrong answer to "is another instance running?" turned into a hung start.
-        let start = Instant::now();
-        let heard = answered_within(Duration::from_millis(120), || {
-            std::thread::sleep(Duration::from_secs(3600));
-            true
-        });
-        assert!(!heard, "a timeout answers no");
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "and answers it at the deadline, not whenever: {:?}",
-            start.elapsed()
-        );
     }
 }
