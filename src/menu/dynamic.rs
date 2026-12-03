@@ -6,7 +6,6 @@
 
 use gtk4::gio::prelude::*;
 
-use crate::config::menu_spec::ConfigFile;
 use crate::menu::builtin::Dynamic;
 use crate::menu::{ActionKind, BuildContext, MenuEntry, MenuKind};
 use crate::model::item::ItemKind;
@@ -63,7 +62,10 @@ fn apps(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
         }
         if !settings.categories.is_empty() {
             let cats = categories_of(&app);
-            if !cats.iter().any(|c| settings.categories.iter().any(|w| w == c)) {
+            if !cats
+                .iter()
+                .any(|c| settings.categories.iter().any(|w| w == c))
+            {
                 continue;
             }
         }
@@ -93,7 +95,9 @@ fn apps(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
 }
 
 fn open_with(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
-    let Some(item) = ctx.item else { return Vec::new() };
+    let Some(item) = ctx.item else {
+        return Vec::new();
+    };
     let mime: &str = if item.kind == ItemKind::Directory {
         "inode/directory"
     } else {
@@ -145,11 +149,7 @@ fn icon_size(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
         .map(|(size, b)| MenuEntry {
             path: format!("dynamic.icon_size.{}", size.id()),
             label: ctx.i18n.tr(b.label_key(), &[]),
-            icon: ctx
-                .spec
-                .menu
-                .show_icons
-                .then(|| b.icon().to_string()),
+            icon: ctx.spec.menu.show_icons.then(|| b.icon().to_string()),
             kind: MenuKind::Leaf(ActionKind::Builtin(b)),
             enabled: true,
             checked: Some(size == ctx.current_size),
@@ -158,11 +158,13 @@ fn icon_size(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
 }
 
 fn bookmarks(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
-    let Some(client) = ctx.client else { return Vec::new() };
+    let Some(client) = ctx.client else {
+        return Vec::new();
+    };
     match client.bookmarks() {
         Ok(map) => map
-            .into_iter()
-            .map(|(name, _)| MenuEntry {
+            .into_keys()
+            .map(|name| MenuEntry {
                 path: format!("dynamic.bookmarks.{name}"),
                 label: name.clone(),
                 icon: ctx
@@ -222,7 +224,7 @@ fn open_in(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
     let mut dirs: Vec<std::path::PathBuf> = vec![ctx.desktop_dir.to_path_buf()];
     if let Some(item) = ctx.item {
         if let Some(parent) = item.path.parent() {
-            if !dirs.iter().any(|d| d == &parent) {
+            if !dirs.iter().any(|d| d == parent) {
                 dirs.push(parent.to_path_buf());
             }
         }
@@ -264,7 +266,9 @@ fn themed_icon_name(app: &gtk4::gio::AppInfo) -> Option<String> {
 /// in the XDG data dirs. No categories means "matches every category filter", so an
 /// unreadable entry is never silently hidden.
 pub fn categories_of(app: &gtk4::gio::AppInfo) -> Vec<String> {
-    let Some(id) = app.id() else { return Vec::new() };
+    let Some(id) = app.id() else {
+        return Vec::new();
+    };
     let kf = gtk4::glib::KeyFile::new();
     let path = std::path::Path::new(id.as_str());
     let loaded = if path.is_absolute() {
@@ -272,15 +276,23 @@ pub fn categories_of(app: &gtk4::gio::AppInfo) -> Vec<String> {
     } else {
         let rel = format!(
             "applications/{}",
-            path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+            path.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
         );
-        kf.load_from_data_dirs(rel, gtk4::glib::KeyFileFlags::NONE).map(|_| ())
+        kf.load_from_data_dirs(rel, gtk4::glib::KeyFileFlags::NONE)
+            .map(|_| ())
     };
     if loaded.is_err() {
         return Vec::new();
     }
     kf.string("Desktop Entry", "Categories")
-        .map(|c| c.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+        .map(|c| {
+            c.split(';')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -288,8 +300,9 @@ pub fn categories_of(app: &gtk4::gio::AppInfo) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::config::default::MENU_DEFAULT;
-    use crate::ui::i18n::I18n;
+    use crate::config::menu_spec::ConfigFile;
     use crate::menu::Visibility;
+    use crate::ui::i18n::I18n;
     use std::path::{Path, PathBuf};
 
     fn row(id: &str, name: &str, launches: u64) -> AppRow {
@@ -337,11 +350,28 @@ mod tests {
         counts: Box<dyn Fn(&str) -> u64>,
     }
 
+    /// Every test gets its own desktop directory. They run in parallel and share one
+    /// process, so a per-process scratch dir has them deleting each other's folders
+    /// mid-assertion.
     fn harness() -> Harness {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Harness {
             cfg: ConfigFile::from_toml_str(MENU_DEFAULT, Path::new("<test>")).unwrap(),
-            i18n: I18n::load(None),
-            dir: std::env::temp_dir().join(format!("dw-dyn-{}", std::process::id())),
+            i18n: {
+                // Assertions below are in English; the machine's locale is not theirs.
+                let mut i = I18n::load(None);
+                i.set_lang("en");
+                i
+            },
+            dir: std::env::temp_dir().join(format!(
+                "dw-dyn-{}-{n}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )),
             counts: Box::new(|_| 0),
         }
     }

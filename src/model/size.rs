@@ -6,7 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum IconSize {
     Sm,
@@ -110,7 +112,10 @@ mod tests {
             IconSize::ALL.iter().map(|s| s.px()).collect::<Vec<_>>(),
             vec![32, 48, 72, 96]
         );
-        let scales: Vec<f32> = IconSize::ALL.iter().map(|s| s.label_scale() as f32).collect();
+        let scales: Vec<f32> = IconSize::ALL
+            .iter()
+            .map(|s| s.label_scale() as f32)
+            .collect();
         assert_eq!(scales, vec![0.85, 1.0, 1.15, 1.30]);
         assert_eq!(IconSize::default(), IconSize::Md);
     }
@@ -134,7 +139,14 @@ mod tests {
     #[test]
     fn state_and_toml_use_the_short_names() {
         assert_eq!(serde_json::to_string(&IconSize::Lg).unwrap(), "\"lg\"");
-        assert_eq!(toml::from_str::<IconSize>("\"xl\"").unwrap(), IconSize::Xl);
+        assert_eq!(IconSize::Xl.id(), "xl");
+        // TOML's document root is a table, so a preset appears as the value of a key.
+        #[derive(Deserialize)]
+        struct Cfg {
+            icon_size: IconSize,
+        }
+        let parsed: Cfg = toml::from_str("icon_size = \"xl\"").unwrap();
+        assert_eq!(parsed.icon_size, IconSize::Xl);
     }
 
     #[test]

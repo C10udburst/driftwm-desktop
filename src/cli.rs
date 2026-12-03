@@ -94,7 +94,13 @@ pub enum Action {
         action: Option<String>,
     },
     /// Move an item to a canvas point (frame centre, Y-up).
-    MoveTo { name: String, x: i32, y: i32 },
+    MoveTo {
+        name: String,
+        #[arg(allow_hyphen_values = true)]
+        x: i32,
+        #[arg(allow_hyphen_values = true)]
+        y: i32,
+    },
     /// Validate the configuration and print every problem found.
     ConfigCheck,
     /// Print the config file path in use.
@@ -144,8 +150,10 @@ impl Args {
     /// Parse argv. `argv[0]` must be the program name.
     pub fn parse_from<I: IntoIterator<Item = String>>(argv: I) -> Result<Args> {
         use clap::FromArgMatches;
-        let matches = Args::command().try_get_matches_from(argv).map_err(clap_to_error)?;
-        Ok(Args::from_arg_matches(&matches).map_err(clap_to_error)?)
+        let matches = Args::command()
+            .try_get_matches_from(argv)
+            .map_err(clap_to_error)?;
+        Args::from_arg_matches(&matches).map_err(clap_to_error)
     }
 
     /// Turn argv into either a daemon start or a command to forward.
@@ -191,7 +199,12 @@ impl Args {
             Action::Completions { shell } => {
                 use clap::CommandFactory;
                 let mut cmd = Args::command();
-                clap_complete::generate(shell.shell(), &mut cmd, "driftwm-desktop", &mut std::io::stdout());
+                clap_complete::generate(
+                    shell.shell(),
+                    &mut cmd,
+                    "driftwm-desktop",
+                    &mut std::io::stdout(),
+                );
                 Ok(Invocation::Handled)
             }
             other => {
@@ -207,7 +220,10 @@ impl Args {
                 match service::forward(&cmd) {
                     Ok(reply) => {
                         if self.json {
-                            println!("{}", serde_json::json!({ "ok": true, "command": cmd.describe(), "reply": reply }));
+                            println!(
+                                "{}",
+                                serde_json::json!({ "ok": true, "command": cmd.describe(), "reply": reply })
+                            );
                         } else {
                             println!("sent: {}", cmd.describe());
                         }
@@ -251,10 +267,20 @@ pub fn to_command(action: &Action) -> Result<Command> {
             names: names.clone(),
             cut: true,
         },
-        Action::IconSize { name, size } => Command::IconSize {
-            name: if name == "all" { None } else { Some(name.clone()) },
-            size: size.clone(),
-        },
+        Action::IconSize { name, size } => {
+            // One bare argument that names a preset is the size for everything; a name
+            // with nothing after it asks what that item's preset is.
+            let (name, size) = match (name.as_str(), size.as_deref()) {
+                (n, None) if crate::model::size::IconSize::parse(n).is_some() => {
+                    ("all".to_string(), Some(n.to_string()))
+                }
+                (n, s) => (n.to_string(), s.map(|s| s.to_string())),
+            };
+            Command::IconSize {
+                name: if name == "all" { None } else { Some(name) },
+                size,
+            }
+        }
         Action::Launch { name, action } => Command::Launch {
             name: name.clone(),
             action: action.clone(),
@@ -378,23 +404,61 @@ mod tests {
             (vec!["refresh"], Command::Refresh),
             (vec!["rearrange"], Command::Rearrange),
             (vec!["reset-grid"], Command::ResetGrid),
-            (vec!["restore", "a.txt"], Command::Restore { name: "a.txt".into() }),
+            (
+                vec!["restore", "a.txt"],
+                Command::Restore {
+                    name: "a.txt".into(),
+                },
+            ),
             (vec!["paste"], Command::Paste),
-            (vec!["copy", "a", "b"], Command::Copy { names: vec!["a".into(), "b".into()], cut: false }),
-            (vec!["cut", "a"], Command::Copy { names: vec!["a".into()], cut: true }),
+            (
+                vec!["copy", "a", "b"],
+                Command::Copy {
+                    names: vec!["a".into(), "b".into()],
+                    cut: false,
+                },
+            ),
+            (
+                vec!["cut", "a"],
+                Command::Copy {
+                    names: vec!["a".into()],
+                    cut: true,
+                },
+            ),
             (
                 vec!["launch", "firefox.desktop", "--action", "new-window"],
-                Command::Launch { name: "firefox.desktop".into(), action: Some("new-window".into()) },
+                Command::Launch {
+                    name: "firefox.desktop".into(),
+                    action: Some("new-window".into()),
+                },
             ),
             (
                 vec!["move-to", "a.txt", "10", "-20"],
-                Command::MoveTo { name: "a.txt".into(), at: [10, -20] },
+                Command::MoveTo {
+                    name: "a.txt".into(),
+                    at: [10, -20],
+                },
             ),
-            (vec!["icon-size"], Command::IconSize { name: None, size: None }),
-            (vec!["icon-size", "lg"], Command::IconSize { name: None, size: Some("lg".into()) }),
+            (
+                vec!["icon-size"],
+                Command::IconSize {
+                    name: None,
+                    size: None,
+                },
+            ),
+            (
+                vec!["icon-size", "lg"],
+                Command::IconSize {
+                    name: None,
+                    size: Some("lg".into()),
+                },
+            ),
             (
                 vec!["icon-size", "a.txt", "xl"],
-                Command::IconSize { name: Some("a.txt".into()), size: Some("xl".into()) },
+                Command::IconSize {
+                    name: Some("a.txt".into()),
+                    size: Some("xl".into()),
+                },
             ),
         ];
         for (argv, want) in cases {
@@ -450,7 +514,10 @@ mod tests {
     fn the_global_flags_apply_wherever_they_sit() {
         let a = parse(["--json", "--config", "/tmp/c.toml", "refresh"]);
         assert!(a.json);
-        assert_eq!(a.config.as_deref(), Some(std::path::Path::new("/tmp/c.toml")));
+        assert_eq!(
+            a.config.as_deref(),
+            Some(std::path::Path::new("/tmp/c.toml"))
+        );
         let b = parse(["refresh", "--json"]);
         assert!(b.json, "a flag after the verb still counts");
     }
@@ -471,11 +538,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dw-cli-check-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("config.toml");
-        std::fs::write(
-            &file,
-            "[desktop]\nicon_size = \"huge\"\n",
-        )
-        .unwrap();
+        std::fs::write(&file, "[desktop]\nicon_size = \"huge\"\n").unwrap();
         let argv: Vec<String> = vec![
             "driftwm-desktop".into(),
             "--config".into(),

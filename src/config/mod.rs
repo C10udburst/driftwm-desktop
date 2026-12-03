@@ -70,7 +70,13 @@ pub fn default_config_file() -> Option<PathBuf> {
             }
         }
     }
-    primary.or_else(|| home.map(|h| h.join(".config").join("driftwm-desktop").join("config.toml")))
+    primary.or_else(|| {
+        home.map(|h| {
+            h.join(".config")
+                .join("driftwm-desktop")
+                .join("config.toml")
+        })
+    })
 }
 
 /// The file that would be written by `config init`, i.e. the XDG_CONFIG_HOME one even
@@ -96,9 +102,7 @@ pub fn state_file() -> Result<PathBuf> {
 }
 
 pub fn launches_file() -> Result<PathBuf> {
-    Ok(state_home()?
-        .join("driftwm-desktop")
-        .join("launches.json"))
+    Ok(state_home()?.join("driftwm-desktop").join("launches.json"))
 }
 
 /// `$XDG_DESKTOP_DIR`, else `~/.config/user-dirs.dirs`, else `~/Desktop`.
@@ -264,7 +268,10 @@ mod tests {
 XDG_DOCUMENTS_DIR="$HOME/Documents"
 XDG_DESKTOP_DIR="$HOME/Pulpit"
 "#;
-        assert_eq!(parse_user_dirs_desktop(text).as_deref(), Some("$HOME/Pulpit"));
+        assert_eq!(
+            parse_user_dirs_desktop(text).as_deref(),
+            Some("$HOME/Pulpit")
+        );
         assert_eq!(parse_user_dirs_desktop("XDG_DESKTOP_DIR=").as_deref(), None);
         assert_eq!(parse_user_dirs_desktop(""), None);
     }
@@ -278,7 +285,10 @@ XDG_DESKTOP_DIR="$HOME/Pulpit"
         assert_eq!(d.launch_debounce_ms, 800);
         assert!(!d.show_hidden);
         let g = GridSettings::default();
-        assert_eq!((g.columns, g.spacing, g.origin), (8, [140, 100], [-350, 250]));
+        assert_eq!(
+            (g.columns, g.spacing, g.origin),
+            (8, [140, 100], [-350, 250])
+        );
         assert_eq!(MenuSettings::default().max_depth, 4);
     }
 

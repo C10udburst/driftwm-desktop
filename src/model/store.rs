@@ -81,7 +81,9 @@ pub fn index(items: &[DesktopItem]) -> BTreeMap<String, DesktopItem> {
 }
 
 fn file_name(p: &Path) -> String {
-    p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    p.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -107,7 +109,10 @@ mod tests {
         std::fs::write(dir.join("notes.txt"), "x").unwrap();
         std::fs::create_dir(dir.join(".hidden-dir")).unwrap();
         let visible = scan(&dir, false, "en");
-        assert_eq!(visible.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["notes.txt"]);
+        assert_eq!(
+            visible.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            vec!["notes.txt"]
+        );
         let all = scan(&dir, true, "en");
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].name, ".hidden-dir", "folders sort first");
@@ -117,11 +122,26 @@ mod tests {
     #[test]
     fn order_is_folders_then_names_case_insensitively() {
         let dir = sandbox("order");
-        for n in ["banana.txt", "Apple.txt", "zeta.desktop", "projects", "Mango"] {
+        for n in ["banana.txt", "Apple.txt", "zeta.desktop"] {
             std::fs::write(dir.join(n), "").unwrap();
         }
-        let got: Vec<String> = scan(&dir, false, "en").into_iter().map(|i| i.name).collect();
-        assert_eq!(got, vec!["Mango", "projects", "zeta.desktop", "Apple.txt", "banana.txt"]);
+        for d in ["projects", "Mango"] {
+            std::fs::create_dir(dir.join(d)).unwrap();
+        }
+        let got: Vec<String> = scan(&dir, false, "en")
+            .into_iter()
+            .map(|i| i.name)
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                "Mango",
+                "projects",
+                "zeta.desktop",
+                "Apple.txt",
+                "banana.txt"
+            ]
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -147,7 +167,11 @@ mod tests {
         let d = diff(&before, &after);
         assert_eq!(d.added, vec!["new.txt".to_string()]);
         assert_eq!(d.removed, vec!["c.txt".to_string()]);
-        assert_eq!(d.changed, vec!["a.txt".to_string()], "rewritten file changed: {d:?}");
+        assert_eq!(
+            d.changed,
+            vec!["a.txt".to_string()],
+            "rewritten file changed: {d:?}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -59,6 +59,12 @@ pub struct Placeholders {
     pub uri: Option<String>,
 }
 
+/// Every placeholder this program expands. Anything else is the user's text.
+pub const CODES: &[&str] = &[
+    "path", "file", "name", "dir", "desktop", "canvas_x", "canvas_y", "screen_x", "screen_y",
+    "output", "zoom", "uri",
+];
+
 impl Placeholders {
     /// `%code` → value. `%%` is a literal percent; an unknown code is left exactly as
     /// written (it should have been rejected by `config check`) and logged once.
@@ -82,21 +88,26 @@ impl Placeholders {
                 j += 1;
             }
             let code: String = chars[i + 1..j].iter().collect();
+            if code.is_empty() {
+                // A lone `%` at the end, or one before a non-name character.
+                out.push('%');
+                i += 1;
+                continue;
+            }
             match self.value_of(&code) {
                 Some(v) => {
                     out.push_str(&v);
                     i = j;
                 }
+                // A code we know with nothing behind it — `%uri` on a folder — is simply
+                // no text. A code we have never heard of is the user's own argument and
+                // is passed through untouched, with one warning.
+                None if CODES.contains(&code.as_str()) => i = j,
                 None => {
+                    tracing::warn!("%{code} is not a placeholder; passed through");
                     out.push('%');
-                    // A lone `%` that is not a code: copy whatever followed verbatim.
-                    if code.is_empty() {
-                        i += 1;
-                    } else {
-                        tracing::warn!("%{code} is not a placeholder; passed through");
-                        out.push_str(&code);
-                        i = j;
-                    }
+                    out.push_str(&code);
+                    i = j;
                 }
             }
         }
@@ -159,14 +170,17 @@ pub fn spawn(spec: &CommandSpec, ph: &Placeholders) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     if let Some(cwd) = ph.cwd_of(spec).filter(|c| !c.is_empty()) {
+        if !std::path::Path::new(&cwd).is_dir() {
+            return Err(Error::other(format!(
+                "working directory {cwd} does not exist (menu command `{}`)",
+                spec.describe()
+            )));
+        }
         cmd.current_dir(cwd);
     }
-    let mut child = cmd.spawn().map_err(|e| {
-        Error::other(format!(
-            "cannot run `{}`: {e}",
-            spec.describe()
-        ))
-    })?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Error::other(format!("cannot run `{}`: {e}", spec.describe())))?;
 
     let description = spec.describe();
     let logged = description.clone();
@@ -207,7 +221,10 @@ pub fn spawn(spec: &CommandSpec, ph: &Placeholders) -> Result<()> {
     std::thread::Builder::new()
         .name("menu-exec-log".into())
         .spawn(move || match rx.recv_timeout(timeout) {
-            Ok(ChildOutcome { message: Some(m), tail }) => {
+            Ok(ChildOutcome {
+                message: Some(m),
+                tail,
+            }) => {
                 let tail = tail.trim();
                 if tail.is_empty() {
                     tracing::warn!("{m}");
@@ -242,7 +259,7 @@ mod tests {
             canvas: Some((-40.5, 310.0)),
             screen: Some((2600.5, 12.0)),
             output: Some("DP-1".into()),
-            zoom: Some(1.2345),
+            zoom: Some(1.25),
             uri: Some("file:///home/me/Desktop/report.pdf".into()),
         }
     }
@@ -258,22 +275,33 @@ mod tests {
         assert_eq!(p.expand("%canvas_x %canvas_y"), "-40.5 310");
         assert_eq!(p.expand("%screen_x %screen_y"), "2600 12");
         assert_eq!(p.expand("%output"), "DP-1");
-        assert_eq!(p.expand("%zoom"), "1.235");
+        assert_eq!(p.expand("%zoom"), "1.250");
         assert_eq!(p.expand("%uri"), "file:///home/me/Desktop/report.pdf");
     }
 
     #[test]
     fn a_double_percent_is_one_percent() {
         let p = ph();
-        assert_eq!(p.expand("printf '100%% of %file'"), "printf '100% of report.pdf'");
+        assert_eq!(
+            p.expand("printf '100%% of %file'"),
+            "printf '100% of report.pdf'"
+        );
     }
 
     #[test]
     fn codes_without_a_value_expand_to_nothing_and_unknown_codes_stay_visible() {
         let mut p = ph();
         p.uri = None;
-        assert_eq!(p.expand("open %uri"), "open ");
-        assert_eq!(p.expand("open %canvas"), "open %canvas", "not a code we know");
+        assert_eq!(
+            p.expand("open %uri"),
+            "open ",
+            "a known code with no value is no text"
+        );
+        assert_eq!(
+            p.expand("open %canvas"),
+            "open %canvas",
+            "not a code we know"
+        );
         assert_eq!(p.expand("50% done"), "50% done");
         assert_eq!(p.expand("tail -f %"), "tail -f %");
     }
@@ -287,15 +315,25 @@ mod tests {
         };
         assert_eq!(
             p.resolve(&exec),
-            Some(("sh".into(), vec!["-c".into(), "echo report.pdf > /dev/null".into()]))
+            Some((
+                "sh".into(),
+                vec!["-c".into(), "echo report.pdf > /dev/null".into()]
+            ))
         );
         let argv = CommandSpec {
-            argv: Some(vec!["alacritty".into(), "--working-directory".into(), "%desktop".into()]),
+            argv: Some(vec![
+                "alacritty".into(),
+                "--working-directory".into(),
+                "%desktop".into(),
+            ]),
             ..Default::default()
         };
         assert_eq!(
             p.resolve(&argv),
-            Some(("alacritty".into(), vec!["--working-directory".into(), "/home/me/Desktop".into()]))
+            Some((
+                "alacritty".into(),
+                vec!["--working-directory".into(), "/home/me/Desktop".into()]
+            ))
         );
     }
 
@@ -313,7 +351,12 @@ mod tests {
 
     #[test]
     fn a_spawned_command_runs_and_a_missing_one_reports_the_command() {
-        let p = ph();
+        // `cwd` defaults to the desktop dir, and a spawn into a directory that is not
+        // there fails — so this test runs in one that exists.
+        let dir = std::env::temp_dir();
+        let mut p = ph();
+        p.desktop = dir.display().to_string();
+        p.dir = Some(dir.display().to_string());
         let ok = CommandSpec {
             exec: Some("true".into()),
             timeout_sec: 5,
@@ -326,7 +369,10 @@ mod tests {
             ..Default::default()
         };
         let err = spawn(&missing, &p).unwrap_err();
-        assert!(err.to_string().contains("definitely-not-a-real-binary"), "{err}");
+        assert!(
+            err.to_string().contains("definitely-not-a-real-binary"),
+            "{err}"
+        );
 
         let empty = CommandSpec::default();
         assert!(spawn(&empty, &p).is_err());

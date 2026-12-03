@@ -2,8 +2,6 @@
 //! starting the desktop, forwarding a command, and printing a report, and turns an error
 //! into an exit code.
 
-use std::io::Write;
-
 use driftwm_desktop::app;
 use driftwm_desktop::cli::{self, Args, Invocation};
 use driftwm_desktop::error::{Error, Result};
@@ -28,11 +26,7 @@ fn real_main() -> Result<i32> {
     init_tracing(&args)?;
 
     match args.dispatch()? {
-        Invocation::Daemon {
-            paths,
-            lang,
-            json,
-        } => {
+        Invocation::Daemon { paths, lang, json } => {
             app::run(args, paths, lang, json)?;
             Ok(0)
         }

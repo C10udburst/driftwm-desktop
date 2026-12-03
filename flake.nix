@@ -21,8 +21,6 @@
               && (baseNameOf path) != "result";
           };
 
-          # No cargoHash: the vendor set is derived from Cargo.lock, so a
-          # dependency bump only touches Cargo.lock.
           cargoLock = {
             lockFile = ./Cargo.lock;
           };
@@ -41,8 +39,6 @@
             final.xdg-utils
           ];
 
-          # Display-backed tests are #[ignore]d and run inside ./debug.sh,
-          # so `nix flake check` never wants a compositor.
           preCheck = ''
             export GDK_BACKEND=wayland
             export GTK_A11Y=none
@@ -117,8 +113,6 @@
             pkgs.hicolor-icon-theme
             pkgs.adwaita-icon-theme
             pkgs.gsettings-desktop-schemas
-            pkgs.driftwm
-            pkgs.weston
             pkgs.cargo-nextest
             pkgs.rust-analyzer
           ];

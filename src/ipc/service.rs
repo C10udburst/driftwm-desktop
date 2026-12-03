@@ -57,8 +57,7 @@ impl Desktop {
     async fn run(&self, json: String) -> std::result::Result<String, zbus::fdo::Error> {
         let cmd = Command::from_json(&json).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
         tracing::debug!("dbus Run({})", cmd.describe());
-        self.bridge
-            .try_send_lossy(UiInbound::Command(cmd.clone()));
+        self.bridge.try_send_lossy(UiInbound::Command(cmd.clone()));
         Ok(cmd.describe())
     }
 
@@ -93,10 +92,12 @@ pub fn start(bridge: Bridge, stop: Arc<AtomicBool>) -> Result<(Service, StatusHa
     let thread_stop = Arc::clone(&stop);
     std::thread::Builder::new()
         .name("dbus-service".into())
-        .spawn(move || match zbus::block_on(serve(bridge, thread_status, thread_stop)) {
-            Ok(()) => tracing::debug!("the D-Bus service finished"),
-            Err(e) => tracing::warn!("{BUS_NAME} is not on the session bus: {e}"),
-        })
+        .spawn(
+            move || match zbus::block_on(serve(bridge, thread_status, thread_stop)) {
+                Ok(()) => tracing::debug!("the D-Bus service finished"),
+                Err(e) => tracing::warn!("{BUS_NAME} is not on the session bus: {e}"),
+            },
+        )
         .map_err(|e| Error::other(format!("spawn the D-Bus thread: {e}")))?;
     Ok((Service { stop }, status))
 }
@@ -104,9 +105,7 @@ pub fn start(bridge: Bridge, stop: Arc<AtomicBool>) -> Result<(Service, StatusHa
 async fn serve(bridge: Bridge, status: StatusHandle, stop: Arc<AtomicBool>) -> zbus::Result<()> {
     let conn = zbus::Connection::session().await?;
     let server = conn.object_server();
-    server
-        .at(OBJECT_PATH, Desktop { bridge, status })
-        .await?;
+    server.at(OBJECT_PATH, Desktop { bridge, status }).await?;
     conn.request_name(BUS_NAME).await?;
     tracing::info!("owning {BUS_NAME}");
 
@@ -130,7 +129,7 @@ pub fn forward(cmd: &Command) -> Result<String> {
             .map_err(|e| Error::NoSession(e.to_string()))?;
         let proxy = zbus::Proxy::new(&conn, BUS_NAME, OBJECT_PATH, INTERFACE)
             .await
-            .map_err(|e| Error::NoInstance("nobody owns org.driftwm.Desktop"))?;
+            .map_err(|_e| Error::NoInstance("nobody owns org.driftwm.Desktop"))?;
         let reply: String = proxy
             .call("Run", &(json,))
             .await
@@ -147,7 +146,7 @@ pub fn remote_status() -> Result<Value> {
             .map_err(|e| Error::NoSession(e.to_string()))?;
         let proxy = zbus::Proxy::new(&conn, BUS_NAME, OBJECT_PATH, INTERFACE)
             .await
-            .map_err(|e| Error::NoInstance("nobody owns org.driftwm.Desktop"))?;
+            .map_err(|_e| Error::NoInstance("nobody owns org.driftwm.Desktop"))?;
         let text: String = proxy
             .call("Status", &())
             .await

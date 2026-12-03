@@ -4,7 +4,7 @@
 //! replaced by `rename` and a watch on the old inode would stop firing the moment someone
 //! saved it.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -83,7 +83,11 @@ pub fn spawn(desktop: &Path, config: Option<&Path>, bridge: Bridge) -> Result<Wa
     tracing::info!(
         "watching {}{}",
         desktop.display(),
-        if config.is_some() { " and the config" } else { "" }
+        if config.is_some() {
+            " and the config"
+        } else {
+            ""
+        }
     );
     let _ = DEBOUNCE; // notify coalesces on its own thread; the window is its backend default
     Ok(WatcherHandle {
@@ -105,7 +109,10 @@ mod tests {
     fn containment_is_prefix_based_not_string_based() {
         let desktop = Path::new("/home/me/Desktop");
         assert!(inside_desktop(desktop, Path::new("/home/me/Desktop/a/b")));
-        assert!(!inside_desktop(desktop, Path::new("/home/me/DesktopOther/a")));
+        assert!(!inside_desktop(
+            desktop,
+            Path::new("/home/me/DesktopOther/a")
+        ));
     }
 
     #[test]

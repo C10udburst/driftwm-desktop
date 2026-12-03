@@ -34,7 +34,9 @@ pub enum Command {
     /// Forget every remembered position.
     ResetGrid,
     /// Forget one item's remembered position.
-    Restore { name: String },
+    Restore {
+        name: String,
+    },
     /// Open a menu at a screen point, optionally on an item.
     Menu {
         root: MenuRoot,
@@ -46,7 +48,10 @@ pub enum Command {
     /// Paste the clipboard onto the desktop (§6.1).
     Paste,
     /// Put items on the clipboard, for a file manager to pick up.
-    Copy { names: Vec<String>, cut: bool },
+    Copy {
+        names: Vec<String>,
+        cut: bool,
+    },
     /// Set the preset for one item, or for every item when `name` is absent. Reading it
     /// back is what `--json` prints.
     IconSize {
@@ -62,7 +67,10 @@ pub enum Command {
         action: Option<String>,
     },
     /// Move an item to a canvas point (frame centre, Y-up).
-    MoveTo { name: String, at: [i32; 2] },
+    MoveTo {
+        name: String,
+        at: [i32; 2],
+    },
     /// Validate the config file and report.
     ConfigCheck,
 }
@@ -99,11 +107,9 @@ impl Command {
                 (MenuRoot::Icon, None) => "menu icon".into(),
             },
             Command::Paste => "paste".into(),
-            Command::Copy { names, cut } => format!(
-                "{} {}",
-                if *cut { "cut" } else { "copy" },
-                names.join(" ")
-            ),
+            Command::Copy { names, cut } => {
+                format!("{} {}", if *cut { "cut" } else { "copy" }, names.join(" "))
+            }
             Command::IconSize { name, size } => match (name, size) {
                 (None, Some(s)) => format!("icon-size {s}"),
                 (Some(n), Some(s)) => format!("icon-size {n} {s}"),
@@ -134,7 +140,9 @@ mod tests {
             Command::Refresh,
             Command::Rearrange,
             Command::ResetGrid,
-            Command::Restore { name: "a.txt".into() },
+            Command::Restore {
+                name: "a.txt".into(),
+            },
             Command::Menu {
                 root: MenuRoot::Icon,
                 name: Some("a.txt".into()),

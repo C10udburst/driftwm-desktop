@@ -146,10 +146,6 @@ pub fn substitute(template: &str, args: &[(&str, &str)]) -> String {
 pub fn detect(setting: &str) -> String {
     // An explicit code is what the user wrote: `pl` means Polish, not "Polish from the
     // region the C library happens to be in".
-    let explicit = setting.trim().to_lowercase();
-    if !explicit.is_empty() && explicit != "auto" {
-        return explicit;
-    }
     let setting = setting.trim();
     if !setting.is_empty() && !setting.eq_ignore_ascii_case("auto") {
         return base_tag(setting);
@@ -168,9 +164,13 @@ pub fn detect(setting: &str) -> String {
 }
 
 fn base_tag(v: &str) -> String {
-    let v = v.trim();
-    let tag = v.split(['.', '@']).next().unwrap_or(v);
-    tag.replace('_', "-").to_ascii_lowercase()
+    // `pl_PL.UTF-8@euro` is Polish. The language subtag is all a locale file is ever
+    // named by, and a region we have no file for must not become a miss for the language.
+    v.trim()
+        .split(['_', '.', '@'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
 }
 
 #[cfg(test)]
@@ -178,7 +178,9 @@ mod tests {
     use super::*;
 
     fn i18n() -> I18n {
-        I18n::load(None)
+        let mut c = I18n::load(None);
+        c.set_lang("en");
+        c
     }
 
     #[test]
@@ -202,14 +204,21 @@ mod tests {
         let mut c = I18n::load(Some(&dir));
         c.set_lang("xx");
         assert_eq!(c.tr("trash", &[]), "Rosz");
-        assert_eq!(c.tr("copy", &[]), "Copy", "untranslated key falls back to English");
+        assert_eq!(
+            c.tr("copy", &[]),
+            "Copy",
+            "untranslated key falls back to English"
+        );
         assert_eq!(c.tr("no_such_key_at_all", &[]), "no_such_key_at_all");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn placeholders_substitute_and_unknown_ones_stay_visible() {
-        assert_eq!(substitute("a {x} b {y}", &[("x", "1"), ("y", "2")]), "a 1 b 2");
+        assert_eq!(
+            substitute("a {x} b {y}", &[("x", "1"), ("y", "2")]),
+            "a 1 b 2"
+        );
         assert_eq!(substitute("keep {z}", &[("x", "1")]), "keep {z}");
         assert_eq!(substitute("brace {", &[]), "brace {");
         assert_eq!(substitute("naïve {w}", &[("w", "é")]), "naïve é");

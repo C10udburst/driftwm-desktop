@@ -41,17 +41,14 @@ impl Latches {
     /// paths that no longer exist.
     pub fn prune(&mut self, window: Duration) {
         let now = Instant::now();
-        self.last.retain(|_, at| now.duration_since(*at) < window * 4);
+        self.last
+            .retain(|_, at| now.duration_since(*at) < window * 4);
     }
 }
 
 /// Launch or open an item: a launcher runs its `Exec=`, everything else goes to the
 /// default handler. Returns `false` when the activation was inside the debounce window.
-pub fn launch(
-    item: &DesktopItem,
-    latches: &mut Latches,
-    debounce: Duration,
-) -> Result<bool> {
+pub fn launch(item: &DesktopItem, latches: &mut Latches, debounce: Duration) -> Result<bool> {
     if !latches.allow(&item.path, debounce) {
         tracing::debug!("{} launched twice inside the debounce window", item.name);
         return Ok(false);
@@ -78,7 +75,10 @@ pub fn launch_action(
         return Err(Error::other(format!("{} is not a launcher", item.name)));
     };
     let Some(action) = launcher.actions.iter().find(|a| a.id == action_id) else {
-        return Err(Error::other(format!("no action {action_id} in {}", item.name)));
+        return Err(Error::other(format!(
+            "no action {action_id} in {}",
+            item.name
+        )));
     };
     if action.argv.is_empty() {
         return Err(Error::other(format!("action {action_id} has no command")));
@@ -155,8 +155,7 @@ pub fn trash(path: &Path) -> Result<()> {
 
 /// Remove for good; directories recursively.
 pub fn delete_permanently(path: &Path) -> Result<()> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| Error::io("stat for delete", e))?;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| Error::io("stat for delete", e))?;
     if meta.is_dir() {
         std::fs::remove_dir_all(path).map_err(|e| Error::io("delete directory", e))?;
     } else {
@@ -169,7 +168,9 @@ pub fn delete_permanently(path: &Path) -> Result<()> {
 pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf> {
     let new_name = new_name.trim();
     if new_name.is_empty() || new_name.contains('/') || new_name == "." || new_name == ".." {
-        return Err(Error::other(format!("not a usable file name: {new_name:?}")));
+        return Err(Error::other(format!(
+            "not a usable file name: {new_name:?}"
+        )));
     }
     let target = path.with_file_name(new_name);
     if target.exists() {
@@ -197,7 +198,9 @@ pub fn unique_name(dir: &Path, stem: &str, extension: &str) -> PathBuf {
         if !path.exists() {
             return path;
         }
-        n += 1;
+        // `(1)` is never used: with `name` taken, the copy is `name (2)` and the next is
+        // `name (3)` — the numbering every other file manager settled on.
+        n = if n == 0 { 2 } else { n + 1 };
         if n > 10_000 {
             // A desktop with ten thousand collisions is not our problem to solve here.
             return dir.join(format!("{stem}-{}{suffix}", std::process::id()));
@@ -241,12 +244,7 @@ fn strip_desktop(name: &str) -> String {
 pub fn reveal(path: &Path) -> Result<()> {
     let uri = gtk4::gio::File::for_path(path).uri().to_string();
     let parent_ = path.parent().unwrap_or(path);
-    if zbus::block_on(show_in_manager(
-        "ShowItems",
-        vec![uri.clone()],
-    ))
-    .is_ok()
-    {
+    if zbus::block_on(show_in_manager("ShowItems", vec![uri.clone()])).is_ok() {
         return Ok(());
     }
     open_path(parent_)
@@ -389,7 +387,10 @@ mod tests {
     #[test]
     fn collisions_get_numbered_names() {
         let dir = sandbox("unique");
-        assert_eq!(unique_name(&dir, "New Folder", "").file_name().unwrap(), "New Folder");
+        assert_eq!(
+            unique_name(&dir, "New Folder", "").file_name().unwrap(),
+            "New Folder"
+        );
         std::fs::create_dir(dir.join("New Folder")).unwrap();
         assert_eq!(
             unique_name(&dir, "New Folder", "").file_name().unwrap(),

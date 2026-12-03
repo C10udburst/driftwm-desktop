@@ -130,11 +130,10 @@ impl PositionStore {
             }
             None => return Err(Error::other("state file has no `version`")),
         }
-        let store: PositionStore =
-            serde_json::from_value(value).map_err(|source| Error::Json {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        let store: PositionStore = serde_json::from_value(value).map_err(|source| Error::Json {
+            path: path.to_path_buf(),
+            source,
+        })?;
         Ok(Some(store))
     }
 
@@ -145,9 +144,12 @@ impl PositionStore {
             std::fs::create_dir_all(dir).map_err(|e| Error::io("create state dir", e))?;
         }
         let tmp = temp_path(path);
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|source| Error::Json { path: path.to_path_buf(), source })?;
-        let mut written = std::fs::File::create(&tmp).map_err(|e| Error::io("create state tmp", e))?;
+        let json = serde_json::to_string_pretty(self).map_err(|source| Error::Json {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut written =
+            std::fs::File::create(&tmp).map_err(|e| Error::io("create state tmp", e))?;
         std::io::Write::write_all(&mut written, json.as_bytes())
             .map_err(|e| Error::io("write state tmp", e))?;
         written
@@ -180,7 +182,8 @@ impl PositionStore {
                 }
             }
             None => {
-                self.items.insert(name.to_string(), StoredItem::new(point, size));
+                self.items
+                    .insert(name.to_string(), StoredItem::new(point, size));
             }
         }
     }
@@ -247,7 +250,11 @@ fn temp_path(path: &Path) -> PathBuf {
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "state.json".to_string());
-    let tmp = format!(".{file}.{}.{:06}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    let tmp = format!(
+        ".{file}.{}.{:06}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
@@ -286,7 +293,11 @@ mod tests {
         ] {
             let path = tmp("corrupt");
             std::fs::write(&path, body).unwrap();
-            assert_eq!(PositionStore::load(&path), PositionStore::default(), "{body:?}");
+            assert_eq!(
+                PositionStore::load(&path),
+                PositionStore::default(),
+                "{body:?}"
+            );
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -294,9 +305,11 @@ mod tests {
     #[test]
     fn round_trip_keeps_positions_sizes_and_hidden() {
         let path = tmp("roundtrip");
-        let mut s = PositionStore::default();
-        s.desktop_dir = PathBuf::from("/home/me/Desktop");
-        s.default_size = IconSize::Lg;
+        let mut s = PositionStore {
+            desktop_dir: PathBuf::from("/home/me/Desktop"),
+            default_size: IconSize::Lg,
+            ..Default::default()
+        };
         s.set_position("report.pdf", (-280, 120), Some((96, 78)));
         s.set_position("notes.txt", (0, 0), None);
         s.set_icon_size("report.pdf", IconSize::Xl);
@@ -364,7 +377,10 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .filter(|n| n.contains("driftwm-desktop-test") && n.ends_with(".tmp"))
             .collect();
-        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
         assert_eq!(PositionStore::load(&path).items.len(), 50);
         let _ = std::fs::remove_file(&path);
     }

@@ -134,14 +134,15 @@ where
 }
 
 impl Entry {
-    /// True for a row that renders (header, separator, action, command or submenu).
+    /// True for a row that draws nothing: no action, no command, no submenu, no header,
+    /// not even a separator. Such an entry is a typo, and says so at load.
     fn is_blank(&self) -> bool {
-        self.separator
-            || (self.action.is_none()
-                && self.exec.is_none()
-                && self.argv.is_none()
-                && self.menu.is_none()
-                && self.label.is_none())
+        !self.separator
+            && self.action.is_none()
+            && self.exec.is_none()
+            && self.argv.is_none()
+            && self.menu.is_none()
+            && self.label.is_none()
     }
 
     fn content_keys(&self) -> Vec<&'static str> {
@@ -184,6 +185,7 @@ impl Root {
 /// The whole config file: the three settings tables and the menu trees.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
+#[derive(Default)]
 pub struct ConfigFile {
     #[serde(default)]
     pub desktop: DesktopSettings,
@@ -198,19 +200,6 @@ pub struct ConfigFile {
     /// Named submenus: `[[menus.views]]` is reached with `menu = "views"`.
     #[serde(default)]
     pub menus: BTreeMap<String, Vec<Entry>>,
-}
-
-impl Default for ConfigFile {
-    fn default() -> Self {
-        Self {
-            desktop: DesktopSettings::default(),
-            grid: GridSettings::default(),
-            menu: MenuSettings::default(),
-            desktop_menu: Vec::new(),
-            icon_menu: Vec::new(),
-            menus: BTreeMap::new(),
-        }
-    }
 }
 
 /// One dropped entry, with the path the user can grep for.
@@ -228,18 +217,8 @@ impl std::fmt::Display for ValidationError {
 
 /// The `%`-codes expanded before a command is spawned.
 pub const PLACEHOLDERS: &[&str] = &[
-    "path",
-    "file",
-    "name",
-    "dir",
-    "desktop",
-    "canvas_x",
-    "canvas_y",
-    "screen_x",
-    "screen_y",
-    "output",
-    "zoom",
-    "uri",
+    "path", "file", "name", "dir", "desktop", "canvas_x", "canvas_y", "screen_x", "screen_y",
+    "output", "zoom", "uri",
 ];
 
 impl ConfigFile {
@@ -324,10 +303,13 @@ impl ConfigFile {
                 continue;
             };
             let child_path = format!("menus.{target}");
-            if stack.iter().any(|s| *s == child_path) {
+            if stack.contains(&child_path) {
                 errs.push(ValidationError {
                     path: at,
-                    message: format!("menu = \"{target}\": submenu cycle ({} -> {target})", stack.join(" -> ")),
+                    message: format!(
+                        "menu = \"{target}\": submenu cycle ({} -> {target})",
+                        stack.join(" -> ")
+                    ),
                 });
                 continue;
             }
@@ -372,7 +354,10 @@ impl ConfigFile {
                 });
             }
         }
-        for (key, raw) in [("when", e.when.as_deref()), ("enabled", e.enabled.as_deref())] {
+        for (key, raw) in [
+            ("when", e.when.as_deref()),
+            ("enabled", e.enabled.as_deref()),
+        ] {
             if let Some(v) = raw {
                 if Condition::parse(v).is_none() {
                     errs.push(ValidationError {
@@ -401,12 +386,7 @@ impl ConfigFile {
 
 /// Flag `%typo` while the message can still name the row that holds it. `%%` is a
 /// literal percent; anything else after `%` must be a known code.
-fn unknown_placeholders(
-    text: &str,
-    at: &str,
-    key: &str,
-    errs: &mut Vec<ValidationError>,
-) {
+fn unknown_placeholders(text: &str, at: &str, key: &str, errs: &mut Vec<ValidationError>) {
     let bytes: Vec<char> = text.chars().collect();
     let mut i = 0;
     while i < bytes.len() {
@@ -452,7 +432,10 @@ mod tests {
         assert!(!cfg.desktop_menu.is_empty(), "desktop menu from the asset");
         assert!(!cfg.icon_menu.is_empty(), "icon menu from the asset");
         let errs = cfg.validate();
-        assert!(errs.is_empty(), "shipped default must validate clean: {errs:#?}");
+        assert!(
+            errs.is_empty(),
+            "shipped default must validate clean: {errs:#?}"
+        );
     }
 
     #[test]
@@ -460,12 +443,20 @@ mod tests {
         let cat: BTreeMap<String, String> =
             serde_json::from_str(crate::config::default::LOCALES[0].1).unwrap();
         for b in crate::menu::builtin::ALL {
-            assert!(cat.contains_key(b.label_key()), "missing key {}", b.label_key());
+            assert!(
+                cat.contains_key(b.label_key()),
+                "missing key {}",
+                b.label_key()
+            );
         }
         let pl: BTreeMap<String, String> =
             serde_json::from_str(crate::config::default::LOCALES[1].1).unwrap();
         for b in crate::menu::builtin::ALL {
-            assert!(pl.contains_key(b.label_key()), "missing pl key {}", b.label_key());
+            assert!(
+                pl.contains_key(b.label_key()),
+                "missing pl key {}",
+                b.label_key()
+            );
         }
     }
 
@@ -498,7 +489,10 @@ menu = "a"
 "#,
         );
         let errs = cfg.validate();
-        assert!(errs.iter().any(|e| e.message.contains("unknown menu")), "{errs:?}");
+        assert!(
+            errs.iter().any(|e| e.message.contains("unknown menu")),
+            "{errs:?}"
+        );
         assert!(
             errs.iter().any(|e| e.message.contains("submenu cycle")),
             "{errs:?}"

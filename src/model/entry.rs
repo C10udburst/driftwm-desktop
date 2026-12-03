@@ -97,7 +97,12 @@ pub fn from_keyfile(kf: &KeyFile, lang: &str) -> Launcher {
     };
 
     let action_ids: Vec<String> = string("Actions")
-        .map(|a| a.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+        .map(|a| {
+            a.split(';')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
     for id in action_ids {
         let group = format!("Desktop Action {id}");
@@ -216,7 +221,8 @@ mod tests {
 
     fn kf(text: &str) -> KeyFile {
         let kf = KeyFile::new();
-        kf.load_from_data(text, gtk4::glib::KeyFileFlags::NONE).unwrap();
+        kf.load_from_data(text, gtk4::glib::KeyFileFlags::NONE)
+            .unwrap();
         kf
     }
 

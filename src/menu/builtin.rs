@@ -286,7 +286,9 @@ mod tests {
             assert_eq!(Builtin::parse(b.id()), Some(*b), "id round-trip");
             // ids are lowercase snake_case, which is what the config file spells.
             assert!(
-                b.id().chars().all(|c| c.is_lowercase() || c.is_ascii_digit() || c == '_'),
+                b.id()
+                    .chars()
+                    .all(|c| c.is_lowercase() || c.is_ascii_digit() || c == '_'),
                 "{} is not snake_case",
                 b.id()
             );
@@ -308,7 +310,10 @@ mod tests {
             // `menu = "apps"` is a submenu, never `action = "apps"`; open_with is both,
             // as a leaf action and as a submenu.
             if *name != "open_with" {
-                assert!(Builtin::parse(name).is_none(), "{name} must not be an action id");
+                assert!(
+                    Builtin::parse(name).is_none(),
+                    "{name} must not be an action id"
+                );
             }
         }
     }

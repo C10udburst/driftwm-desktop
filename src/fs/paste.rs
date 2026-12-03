@@ -9,28 +9,45 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::error::{Error, Result};
-use crate::fs::actions::unique_name;
+use crate::error::Error;
 use crate::fs::clip::ClipContent;
 
 /// One file operation the planner decided to perform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
-    Copy { src: PathBuf, dst: PathBuf },
-    Move { src: PathBuf, dst: PathBuf },
+    Copy {
+        src: PathBuf,
+        dst: PathBuf,
+    },
+    Move {
+        src: PathBuf,
+        dst: PathBuf,
+    },
     /// Bytes from the clipboard (an image with no source file).
-    Write { dst: PathBuf, bytes: Vec<u8> },
+    Write {
+        dst: PathBuf,
+        bytes: Vec<u8>,
+    },
     /// Text from the clipboard, written under a name the user typed.
-    WriteText { dst: PathBuf, text: String },
+    WriteText {
+        dst: PathBuf,
+        text: String,
+    },
     /// A single `http(s)` URI, as a `.desktop` link file.
-    Link { dst: PathBuf, url: String },
+    Link {
+        dst: PathBuf,
+        url: String,
+    },
 }
 
 impl Job {
     pub fn destination(&self) -> &Path {
         match self {
-            Job::Copy { dst, .. } | Job::Move { dst, .. } | Job::Write { dst, .. }
-            | Job::WriteText { dst, .. } | Job::Link { dst, .. } => dst,
+            Job::Copy { dst, .. }
+            | Job::Move { dst, .. }
+            | Job::Write { dst, .. }
+            | Job::WriteText { dst, .. }
+            | Job::Link { dst, .. } => dst,
         }
     }
 }
@@ -52,7 +69,12 @@ impl Plan {
 
 /// Plan a file paste. `cut` turns the copies into moves; collisions become
 /// `name (2).ext`; a directory pasted into the desktop it already sits on is refused.
-pub fn plan_files(paths: &[PathBuf], cut: bool, desktop: &Path, exists: &dyn Fn(&Path) -> bool) -> Plan {
+pub fn plan_files(
+    paths: &[PathBuf],
+    cut: bool,
+    desktop: &Path,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Plan {
     let mut plan = Plan::default();
     for src in paths {
         if src == desktop {
@@ -66,7 +88,16 @@ pub fn plan_files(paths: &[PathBuf], cut: bool, desktop: &Path, exists: &dyn Fn(
                 .push((src.clone(), "a folder cannot be pasted into itself".into()));
             continue;
         }
-        let Some(name) = src.file_name() else { continue };
+        if !src.try_exists().unwrap_or(false) {
+            // The clipboard named something that is no longer there — moved, unmounted,
+            // deleted elsewhere. Say so instead of queueing a job that must fail (§6.1).
+            plan.refused
+                .push((src.clone(), "it is no longer there".into()));
+            continue;
+        }
+        let Some(name) = src.file_name() else {
+            continue;
+        };
         let name = name.to_string_lossy().into_owned();
         let (stem, ext) = split_name(&name);
         let dst = unique_name_with(desktop, &stem, &ext, exists);
@@ -86,7 +117,13 @@ pub fn plan_files(paths: &[PathBuf], cut: bool, desktop: &Path, exists: &dyn Fn(
 }
 
 /// Plan a write of clipboard bytes (an image) under the name the dialog returned.
-pub fn plan_bytes(bytes: Vec<u8>, mime: &str, desktop: &Path, typed: &str, exists: &dyn Fn(&Path) -> bool) -> Plan {
+pub fn plan_bytes(
+    bytes: Vec<u8>,
+    mime: &str,
+    desktop: &Path,
+    typed: &str,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Plan {
     let name = name_for(typed, "Image", extension_of(mime), exists);
     Plan {
         jobs: vec![Job::Write {
@@ -99,7 +136,12 @@ pub fn plan_bytes(bytes: Vec<u8>, mime: &str, desktop: &Path, typed: &str, exist
 
 /// Plan a write of clipboard text. `.txt` is appended unless the typed name already has
 /// an extension.
-pub fn plan_text(text: String, desktop: &Path, typed: &str, exists: &dyn Fn(&Path) -> bool) -> Plan {
+pub fn plan_text(
+    text: String,
+    desktop: &Path,
+    typed: &str,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Plan {
     let name = name_for(typed, "Text", "txt", exists);
     Plan {
         jobs: vec![Job::WriteText {
@@ -157,7 +199,12 @@ pub fn extension_of(mime: &str) -> &'static str {
 
 /// Honour a typed extension: `Photo` + `png` → `Photo.png`; `Photo.jpg` stays itself;
 /// a name with any extension in it is left alone.
-pub fn name_for(typed: &str, stem_fallback: &str, extension: &str, exists: &dyn Fn(&Path) -> bool) -> String {
+pub fn name_for(
+    typed: &str,
+    stem_fallback: &str,
+    extension: &str,
+    exists: &dyn Fn(&Path) -> bool,
+) -> String {
     let typed = typed.trim();
     let (stem, ext) = if typed.is_empty() {
         (stem_fallback.to_string(), extension.to_string())
@@ -179,7 +226,12 @@ pub fn name_for(typed: &str, stem_fallback: &str, extension: &str, exists: &dyn 
 }
 
 /// [`unique_name`] against an injected existence oracle, so the plan is testable.
-fn unique_name_with(dir: &Path, stem: &str, extension: &str, exists: &dyn Fn(&Path) -> bool) -> PathBuf {
+fn unique_name_with(
+    dir: &Path,
+    stem: &str,
+    extension: &str,
+    exists: &dyn Fn(&Path) -> bool,
+) -> PathBuf {
     let suffix = if extension.is_empty() {
         String::new()
     } else {
@@ -187,18 +239,18 @@ fn unique_name_with(dir: &Path, stem: &str, extension: &str, exists: &dyn Fn(&Pa
     };
     let mut n: u32 = 0;
     loop {
-        // `report.txt`, `report (2).txt`, `report (3).txt` — the first free slot, and no
-        // "(1)" anywhere, which is what every other file manager writes.
+        // `report.txt`, `report (2).txt`, `report (3).txt` — the number goes *before* the
+        // extension, and `(1)` never appears: with `report.txt` taken, the copy is `(2)`.
         let name = if n == 0 {
             format!("{stem}{suffix}")
         } else {
-            format!("{stem} ({})", n + 1)
+            format!("{stem} ({n}){suffix}")
         };
         let path = dir.join(name);
         if !exists(&path) {
             return path;
         }
-        n += 1;
+        n = if n == 0 { 2 } else { n + 1 };
         if n > 10_000 {
             return dir.join(format!("{stem}-{}{suffix}", std::process::id()));
         }
@@ -285,12 +337,7 @@ mod tests {
     impl Fake {
         fn new<I: IntoIterator<Item = &'static str>>(names: I) -> Self {
             Self {
-                there: RefCell::new(
-                    names
-                        .into_iter()
-                        .map(|n| PathBuf::from(n))
-                        .collect::<HashSet<_>>(),
-                ),
+                there: RefCell::new(names.into_iter().map(PathBuf::from).collect::<HashSet<_>>()),
             }
         }
         fn exists(&self) -> impl Fn(&Path) -> bool + '_ {
@@ -298,10 +345,28 @@ mod tests {
         }
     }
 
+    /// A source the planner can find: it checks that what the clipboard named is still
+    /// there before it plans a job.
+    fn real_source(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dw-paste-{}-{name}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, "x").unwrap();
+        path
+    }
+
     #[test]
     fn a_cut_paste_moves_and_a_copy_paste_copies() {
         let desktop = Path::new("/Desktop");
-        let src = Path::new("/Other/a.txt");
+        let src = real_source("a.txt");
+        let src = src.as_path();
         let plan = plan_files(&[src.to_path_buf()], false, desktop, &|_| false);
         assert_eq!(
             plan.jobs,
@@ -324,8 +389,10 @@ mod tests {
     fn collisions_become_numbered_copies() {
         let desktop = Path::new("/Desktop");
         let fake = Fake::new(["/Desktop/a.txt", "/Desktop/a (2).txt"]);
-        let plan = plan_files(&[PathBuf::from("/Other/a.txt")], false, desktop, &fake.exists());
+        let src = real_source("a.txt");
+        let plan = plan_files(std::slice::from_ref(&src), false, desktop, &fake.exists());
         assert_eq!(plan.jobs[0].destination(), Path::new("/Desktop/a (3).txt"));
+        std::fs::remove_dir_all(src.parent().unwrap()).ok();
     }
 
     #[test]
@@ -342,7 +409,11 @@ mod tests {
             &PathBuf::from("/Desktop/projects"),
             &|_| false,
         );
-        assert_eq!(plan.refused.len(), 1, "a folder into its own parent still counts");
+        assert_eq!(
+            plan.refused.len(),
+            1,
+            "a folder into its own parent still counts"
+        );
     }
 
     #[test]
@@ -366,7 +437,10 @@ mod tests {
         assert_eq!(name_for("notes.md", "Text", "txt", &none), "notes.md");
         // A name already taken gets the numbered form.
         let taken = Fake::new(["notes.txt"]);
-        assert_eq!(name_for("notes", "Text", "txt", &taken.exists()), "notes (2).txt");
+        assert_eq!(
+            name_for("notes", "Text", "txt", &taken.exists()),
+            "notes (2).txt"
+        );
     }
 
     #[test]
@@ -379,7 +453,10 @@ mod tests {
 
     #[test]
     fn split_name_leaves_a_dotfile_alone() {
-        assert_eq!(split_name("archive.tar.gz"), ("archive.tar".into(), "gz".into()));
+        assert_eq!(
+            split_name("archive.tar.gz"),
+            ("archive.tar".into(), "gz".into())
+        );
         assert_eq!(split_name("report"), ("report".into(), String::new()));
         assert_eq!(split_name(".hidden"), (".hidden".into(), String::new()));
     }
@@ -417,7 +494,11 @@ mod tests {
         };
         let (written, errors) = execute(&plan);
         assert_eq!(written.len(), 4, "four landed");
-        assert_eq!(errors.len(), 1, "the missing source is one error, not a crash");
+        assert_eq!(
+            errors.len(),
+            1,
+            "the missing source is one error, not a crash"
+        );
         assert_eq!(std::fs::read(dir.join("copy.txt")).unwrap(), b"hello");
         assert_eq!(std::fs::read(dir.join("image.png")).unwrap(), vec![1, 2, 3]);
         let link = std::fs::read_to_string(dir.join("link.desktop")).unwrap();

@@ -161,7 +161,11 @@ mod tests {
         let p = dir.join("broken.desktop");
         std::fs::write(&p, "this is not a key file at all").unwrap();
         let it = DesktopItem::scan(&p, "en");
-        assert_eq!(it.kind, ItemKind::File, "unparseable: no launcher, no crash");
+        assert_eq!(
+            it.kind,
+            ItemKind::File,
+            "unparseable: no launcher, no crash"
+        );
         assert_eq!(it.label(), "broken");
         std::fs::remove_file(&p).unwrap();
     }

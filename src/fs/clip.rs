@@ -41,9 +41,15 @@ impl ClipState {
     pub fn of(clipboard: &gtk4::gdk::Clipboard) -> ClipState {
         let formats = clipboard.formats();
         let contains = |mime: &str| formats.contain_mime_type(mime);
-        let image = ["image/png", "image/jpeg", "image/bmp", "image/tiff", "image/webp"]
-            .iter()
-            .any(|m| contains(m));
+        let image = [
+            "image/png",
+            "image/jpeg",
+            "image/bmp",
+            "image/tiff",
+            "image/webp",
+        ]
+        .iter()
+        .any(|m| contains(m));
         ClipState {
             files: contains(COPIED_FILES_MIME) || contains(URI_LIST_MIME),
             text: contains("text/plain") || contains("UTF8_STRING") || contains("STRING"),
@@ -58,9 +64,15 @@ impl ClipState {
 pub enum ClipContent {
     Nothing,
     /// A file list, with the cut flag from `x-special/gnome-copied-files` when present.
-    Files { paths: Vec<PathBuf>, cut: bool },
+    Files {
+        paths: Vec<PathBuf>,
+        cut: bool,
+    },
     /// A screenshot or browser image: no source file to copy from, so §6.1 asks for a name.
-    Image { bytes: Vec<u8>, mime: String },
+    Image {
+        bytes: Vec<u8>,
+        mime: String,
+    },
     Text(String),
     /// A single `http(s)` URI, which becomes a `.desktop` link file.
     Url(String),
@@ -74,16 +86,23 @@ pub fn offer(clipboard: &gtk4::gdk::Clipboard, paths: &[PathBuf], cut: bool) -> 
     }
     let uris: Vec<String> = paths.iter().map(|p| file_uri(p)).collect();
     let uri_provider = gtk4::gdk::ContentProvider::for_value(&uris.to_value());
-    let flag = if cut { b"cut:".as_slice() } else { b"copy:".as_slice() };
+    let flag = if cut {
+        b"cut:".as_slice()
+    } else {
+        b"copy:".as_slice()
+    };
     let mut body = Vec::with_capacity(flag.len() + uris.iter().map(|u| u.len() + 1).sum::<usize>());
     body.extend_from_slice(flag);
     for u in &uris {
         body.extend_from_slice(u.as_bytes());
         body.push(b'\n');
     }
-    let flag_provider = gtk4::gdk::ContentProvider::for_bytes(COPIED_FILES_MIME, &gtk4::glib::Bytes::from(&body));
+    let flag_provider =
+        gtk4::gdk::ContentProvider::for_bytes(COPIED_FILES_MIME, &gtk4::glib::Bytes::from(&body));
     let union = gtk4::gdk::ContentProvider::new_union(&[uri_provider, flag_provider]);
-    clipboard.set_content(Some(&union));
+    clipboard
+        .set_content(Some(&union))
+        .map_err(|e| Error::other(format!("clipboard offer refused: {e}")))?;
     Ok(())
 }
 
@@ -245,9 +264,12 @@ struct Partial {
 
 /// Fan-in for the parallel clipboard reads: each completion decrements, the last one
 /// answers, and nobody ever answers twice.
+/// Whoever asked for the clipboard contents, to be called exactly once.
+type OnDone = Box<dyn FnOnce(ClipContent)>;
+
 struct Joiner {
     shared: Rc<RefCell<Partial>>,
-    done: Rc<RefCell<Option<Box<dyn FnOnce(ClipContent)>>>>,
+    done: Rc<RefCell<Option<OnDone>>>,
 }
 
 impl Joiner {
@@ -362,7 +384,6 @@ fn read_to_string(stream: gtk4::gio::InputStream) -> Result<String> {
 }
 
 fn read_to_end(stream: gtk4::gio::InputStream) -> Result<Vec<u8>> {
-    use gtk4::gio::prelude::InputStreamExt;
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -398,11 +419,15 @@ mod tests {
 
     #[test]
     fn a_uri_list_becomes_paths_and_ignores_junk() {
-        let text = "# comment\nfile:///home/me/a%20b.txt\nfile:///home/me/c.txt\r\nhttp://example.org/x\n";
+        let text =
+            "# comment\nfile:///home/me/a%20b.txt\nfile:///home/me/c.txt\r\nhttp://example.org/x\n";
         let paths = parse_uri_list(text);
         assert_eq!(
             paths,
-            vec![PathBuf::from("/home/me/a b.txt"), PathBuf::from("/home/me/c.txt")]
+            vec![
+                PathBuf::from("/home/me/a b.txt"),
+                PathBuf::from("/home/me/c.txt")
+            ]
         );
     }
 
@@ -414,7 +439,10 @@ mod tests {
         let (cut, _) = parse_copied_files("copy:file:///a\n");
         assert!(!cut);
         let (cut, paths) = parse_copied_files("file:///a\n");
-        assert!(!cut, "a bare URI list under this mime type still counts as a copy");
+        assert!(
+            !cut,
+            "a bare URI list under this mime type still counts as a copy"
+        );
         assert_eq!(paths.len(), 1);
     }
 
@@ -437,9 +465,15 @@ mod tests {
                 mime: "image/png".into()
             }
         );
-        assert_eq!(classify(None, None, None, text), ClipContent::Text("hello".into()));
+        assert_eq!(
+            classify(None, None, None, text),
+            ClipContent::Text("hello".into())
+        );
         assert_eq!(classify(None, None, None, None), ClipContent::Nothing);
-        assert_eq!(classify(None, None, Some((vec![], String::new())), None), ClipContent::Nothing);
+        assert_eq!(
+            classify(None, None, Some((vec![], String::new())), None),
+            ClipContent::Nothing
+        );
     }
 
     #[test]
@@ -449,7 +483,12 @@ mod tests {
             ClipContent::Url("https://example.org".into())
         );
         assert_eq!(
-            classify(None, None, None, Some("see https://example.org for details".into())),
+            classify(
+                None,
+                None,
+                None,
+                Some("see https://example.org for details".into())
+            ),
             ClipContent::Text("see https://example.org for details".into())
         );
     }
@@ -457,7 +496,11 @@ mod tests {
     #[test]
     fn an_empty_clipboard_is_not_pasteable() {
         assert!(!ClipState::default().pasteable());
-        assert!(ClipState { text: true, ..Default::default() }.pasteable());
+        assert!(ClipState {
+            text: true,
+            ..Default::default()
+        }
+        .pasteable());
     }
 
     #[test]

@@ -31,14 +31,27 @@ pub struct ItemView {
 #[derive(Debug, Clone, PartialEq)]
 pub enum WidgetEvent {
     /// Left click, `double` = the second press of a double click.
-    Activated { name: String, double: bool },
+    Activated {
+        name: String,
+        double: bool,
+    },
     /// Right click, with the pointer's screen position.
-    ContextMenu { name: String, screen: (i32, i32) },
+    ContextMenu {
+        name: String,
+        screen: (i32, i32),
+    },
     /// Motion past the drag threshold: the core asks for the compositor move grab.
-    DragBegin { name: String },
-    Hover { name: String, hovered: bool },
+    DragBegin {
+        name: String,
+    },
+    Hover {
+        name: String,
+        hovered: bool,
+    },
     /// Ctrl/Shift drag started: the item's URI is offered to whatever is under us.
-    DragExport { name: String },
+    DragExport {
+        name: String,
+    },
 }
 
 const HOVER_CLASS: &str = "desktop-icon-hover";
@@ -59,12 +72,16 @@ window.desktop-icon-window > * {
   background: none;
   background-color: transparent;
 }
-window.desktop-icon-window decoration { display: none; }
 "#;
 
 const CSS: &str = r#"
 .desktop-icon { padding: 2px 4px; border-radius: 8px; }
 .desktop-icon-hover { background: alpha(currentColor, 0.14); }
+.desktop-icon-label { color: inherit; }
+.desktop-icon-window.size-sm .desktop-icon-label { font-size: 85%; }
+.desktop-icon-window.size-md .desktop-icon-label { font-size: 100%; }
+.desktop-icon-window.size-lg .desktop-icon-label { font-size: 115%; }
+.desktop-icon-window.size-xl .desktop-icon-label { font-size: 130%; }
 "#;
 
 /// Install our CSS once per process: transparency at `USER` priority because it is
@@ -72,7 +89,9 @@ const CSS: &str = r#"
 pub fn install_css() {
     static DONE: std::sync::Once = std::sync::Once::new();
     DONE.call_once(|| {
-        let Some(display) = gtk4::gdk::Display::default() else { return };
+        let Some(display) = gtk4::gdk::Display::default() else {
+            return;
+        };
         let structure = gtk4::CssProvider::new();
         structure.load_from_string(CSS_TRANSPARENT);
         gtk4::style_context_add_provider_for_display(
@@ -97,9 +116,10 @@ pub struct IconWindow {
     box_: gtk4::Box,
     image: gtk4::Image,
     label: gtk4::Label,
-    label_css: gtk4::CssProvider,
     name: String,
-    /// The item's absolute path, for the URI we offer to other applications.
+    /// The item's absolute path, for the URI we offer to other applications. Kept on the
+    /// window as well as in the store: a drag can start on a window whose item has just
+    /// been re-scanned, and the surface is the thing the user is actually holding.
     path: std::path::PathBuf,
     view: RefCell<ItemView>,
 }
@@ -137,13 +157,7 @@ impl IconWindow {
         label.set_text(&view.label);
         label.set_halign(gtk4::Align::Center);
 
-        let label_css = gtk4::CssProvider::new();
-        {
-            let scale = (view.size.label_scale() * 100.0).round() as i32;
-            let css = format!("label {{ font-size: {scale}%; }}");
-            label_css.load_from_string(&css);
-            label.style_context().add_provider(&label_css, gtk4::STYLE_PROVIDER_PRIORITY_USER);
-        }
+        label.add_css_class("desktop-icon-label");
 
         box_.append(&image);
         box_.append(&label);
@@ -155,7 +169,6 @@ impl IconWindow {
             box_,
             image,
             label,
-            label_css,
             name: item.name.clone(),
             path: item.path.clone(),
             view: RefCell::new(view.clone()),
@@ -208,14 +221,19 @@ impl IconWindow {
                 if grabbed2.get() {
                     return;
                 }
-                let Some((sx, sy)) = g.start_point() else { return };
+                let Some((sx, sy)) = g.start_point() else {
+                    return;
+                };
                 if (x - sx).hypot(y - sy) < threshold {
                     return;
                 }
                 grabbed2.set(true);
                 // Ctrl or Shift means "export this URI", not "move this icon": the
                 // DragSource below takes that case, so we stay out of it.
-                if held_modifiers(&g.current_event_state()).iter().any(|m| m == "ctrl" || m == "shift") {
+                if held_modifiers(&g.current_event_state())
+                    .iter()
+                    .any(|m| m == "ctrl" || m == "shift")
+                {
                     cb(WidgetEvent::DragExport { name: name.clone() });
                 } else {
                     cb(WidgetEvent::DragBegin { name: name.clone() });
@@ -244,7 +262,9 @@ impl IconWindow {
                     return None;
                 }
                 cb(WidgetEvent::DragExport { name: name.clone() });
-                Some(gtk4::gdk::ContentProvider::for_value(&vec![uri.clone()].to_value()))
+                Some(gtk4::gdk::ContentProvider::for_value(
+                    &vec![uri.clone()].to_value(),
+                ))
             });
         }
         self.window.add_controller(source);
@@ -283,6 +303,11 @@ impl IconWindow {
         &self.window
     }
 
+    /// What a drag of this window exports, and what a copy puts on the clipboard.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
     /// Update what is shown. Cheap: only the parts that changed are touched.
     pub fn update(&self, view: &ItemView) {
         if self.label.text().as_str() != view.label {
@@ -290,9 +315,13 @@ impl IconWindow {
         }
         if self.view.borrow().size != view.size {
             self.image.set_pixel_size(view.size.px());
-            let scale = (view.size.label_scale() * 100.0).round() as i32;
-            let css = format!("label {{ font-size: {scale}%; }}");
-            self.label_css.load_from_string(&css);
+            // The font scale is a class, not a per-widget provider: GTK 4.10 deprecated
+            // `Widget::style_context`, and four presets are four rules anyway.
+            for size in IconSize::ALL {
+                self.window.remove_css_class(&format!("size-{}", size.id()));
+            }
+            self.window
+                .add_css_class(&format!("size-{}", view.size.id()));
         }
         if self.view.borrow().icon != view.icon {
             self.set_icon(view.icon.as_deref());
@@ -325,7 +354,9 @@ impl IconWindow {
     /// Size the window from the label's own Pango metrics (D8): the label defines the
     /// width, so nothing ellipsises and rows align on their top edges.
     pub fn measure(&self) -> (i32, i32) {
-        let layout = self.label.create_pango_layout(Some(self.label.text().as_str()));
+        let layout = self
+            .label
+            .create_pango_layout(Some(self.label.text().as_str()));
         let (text_w, text_h) = layout.pixel_size();
         let icon = self.view.borrow().size.px();
         let w = text_w.max(icon) + 16;
@@ -443,7 +474,10 @@ mod tests {
     fn a_path_becomes_a_file_uri() {
         let uri = path_to_uri("/tmp/a b.txt");
         assert!(uri.starts_with("file://"), "{uri}");
-        assert!(uri.contains("a%20b.txt") || uri.contains("a b.txt"), "{uri}");
+        assert!(
+            uri.contains("a%20b.txt") || uri.contains("a b.txt"),
+            "{uri}"
+        );
     }
 
     #[test]

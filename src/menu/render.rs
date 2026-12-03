@@ -19,11 +19,52 @@ pub const GROUP: &str = "desk";
 /// the action's state is the one GTK marks.
 pub const RADIO_ACTION: &str = "radio";
 
+/// One row of a surface that draws the menu itself. `render` produces this alongside the
+/// `gio::Menu`: GLib keeps section contents behind a link it refuses to hand back
+/// (`g_menu_model_get_item_link` answers `append_submenu` and answers NULL for a section),
+/// so a surface that is not `GtkPopoverMenu` cannot walk the model. This tree is that walk,
+/// done once, while the structure is still ours.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Row {
+    Separator,
+    Heading(String),
+    Item {
+        label: String,
+        icon: Option<String>,
+        enabled: bool,
+        checked: bool,
+        /// What to activate, in `desk.a12` form.
+        action: String,
+    },
+    Submenu {
+        label: String,
+        icon: Option<String>,
+        rows: Vec<Row>,
+    },
+}
+
+impl Row {
+    /// Draw order for a surface that cannot nest: a submenu becomes its label as a
+    /// heading, then its own rows.
+    pub fn flatten(&self, out: &mut Vec<Row>) {
+        match self {
+            Row::Submenu { label, rows, .. } => {
+                out.push(Row::Heading(label.clone()));
+                for r in rows {
+                    r.flatten(out);
+                }
+            }
+            other => out.push(other.clone()),
+        }
+    }
+}
+
 /// A rendered menu: the model to show, the actions to activate, and the entries behind
 /// them so the dispatcher can recover what the user picked.
 pub struct Rendered {
     pub menu: gtk4::gio::Menu,
     pub actions: gtk4::gio::SimpleActionGroup,
+    rows: Vec<Row>,
     entries: Rc<RefCell<Vec<MenuEntry>>>,
     /// action name (`"desk.a12"`) → index into `entries`.
     by_action: HashMap<String, usize>,
@@ -52,8 +93,10 @@ impl Rendered {
     pub fn detailed_action(&self, action_name: &str) -> Option<String> {
         self.by_action
             .keys()
-            .find(|k| k.ends_with(&format!(".{GROUP}/{action_name}")[1..])
-                || k.ends_with(&format!(".{action_name}")[1..]))
+            .find(|k| {
+                k.ends_with(&format!(".{GROUP}/{action_name}")[1..])
+                    || k.ends_with(&format!(".{action_name}")[1..])
+            })
             .cloned()
     }
 }
@@ -72,12 +115,29 @@ where
     // this call, and it must not borrow anything from here.
     let on_invoke = Rc::new(on_invoke);
     let mut by_action: HashMap<String, usize> = HashMap::new();
-    render_level(entries, &menu, &actions, &flat, &mut by_action, &on_invoke);
+    let rows = render_level(entries, &menu, &actions, &flat, &mut by_action, &on_invoke);
     Rendered {
         menu,
         actions,
+        rows,
         entries: flat,
         by_action,
+    }
+}
+
+impl Rendered {
+    /// The row tree a surface that draws its own rows should draw.
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    /// Every row, in draw order, with nested submenus inlined at `depth`.
+    pub fn flattened(&self) -> Vec<Row> {
+        let mut out = Vec::new();
+        for row in &self.rows {
+            row.flatten(&mut out);
+        }
+        out
     }
 }
 
@@ -88,9 +148,11 @@ fn render_level<F>(
     flat: &Rc<RefCell<Vec<MenuEntry>>>,
     by_action: &mut HashMap<String, usize>,
     on_invoke: &Rc<F>,
-) where
+) -> Vec<Row>
+where
     F: Fn(MenuEntry) + 'static,
 {
+    let mut rows: Vec<Row> = Vec::new();
     // Separators in a GMenu model are the seams between sections, so a run of entries
     // becomes one section and each separator closes it.
     let mut section = gtk4::gio::Menu::new();
@@ -98,7 +160,7 @@ fn render_level<F>(
     // The radio group needs the checked index before its first row, so look it up once.
     let checked_index = entries.iter().position(|e| e.checked == Some(true));
     let mut radio_added = false;
-    let mut flush = |menu: &gtk4::gio::Menu, section: &mut gtk4::gio::Menu, had: &mut bool| {
+    let flush = |menu: &gtk4::gio::Menu, section: &mut gtk4::gio::Menu, had: &mut bool| {
         if *had {
             menu.append_section(None, section);
             *section = gtk4::gio::Menu::new();
@@ -109,6 +171,7 @@ fn render_level<F>(
     for entry in entries {
         if entry.is_separator() {
             flush(menu, &mut section, &mut have_items);
+            rows.push(Row::Separator);
             continue;
         }
         match &entry.kind {
@@ -118,10 +181,17 @@ fn render_level<F>(
                 flush(menu, &mut section, &mut have_items);
                 // A section with a label and no items is what GTK draws as a heading.
                 menu.append_section(Some(&entry.label), &gtk4::gio::Menu::new());
+                rows.push(Row::Heading(entry.label.clone()));
             }
             MenuKind::Submenu(children) => {
                 let sub = gtk4::gio::Menu::new();
-                render_level(children, &sub, actions, flat, by_action, on_invoke);
+                let children_rows =
+                    render_level(children, &sub, actions, flat, by_action, on_invoke);
+                rows.push(Row::Submenu {
+                    label: entry.label.clone(),
+                    icon: entry.icon.clone(),
+                    rows: children_rows,
+                });
                 let item = gtk4::gio::MenuItem::new(Some(&entry.label), None);
                 item.set_submenu(Some(&sub));
                 if let Some(icon) = entry.icon.as_deref() {
@@ -139,7 +209,9 @@ fn render_level<F>(
                     list.len() - 1
                 };
                 let _ = action; // the payload travels with the entry, not the action name
-                let item = if entry.checked.is_some() {
+                let item;
+                let action_name;
+                if entry.checked.is_some() {
                     // Radio rows: ONE stateful action for the group, each item naming its
                     // own target. The item whose target equals the action's state is the
                     // one the theme draws a mark against.
@@ -157,7 +229,9 @@ fn render_level<F>(
                         let on_invoke = Rc::clone(on_invoke);
                         act.connect_activate(move |_, param| {
                             let Some(text) = param.and_then(|v| v.str().map(|s| s.to_string()))
-                            else { return };
+                            else {
+                                return;
+                            };
                             if let Ok(i) = text.parse::<usize>() {
                                 if let Some(entry) = flat2.borrow().get(i).cloned() {
                                     on_invoke(entry);
@@ -168,10 +242,11 @@ fn render_level<F>(
                         radio_added = true;
                     }
                     by_action.insert(format!("{GROUP}.{RADIO_ACTION}::{index}"), index);
-                    gtk4::gio::MenuItem::new(
+                    action_name = format!("{RADIO_ACTION}::{index}");
+                    item = gtk4::gio::MenuItem::new(
                         Some(&entry.label),
                         Some(&format!("{RADIO_ACTION}::{index}")),
-                    )
+                    );
                 } else {
                     let action_id = format!("a{index}");
                     let act = gtk4::gio::SimpleAction::new(&action_id, None);
@@ -185,8 +260,9 @@ fn render_level<F>(
                     });
                     actions.add_action(&act);
                     by_action.insert(format!("{GROUP}.{action_id}"), index);
-                    gtk4::gio::MenuItem::new(Some(&entry.label), Some(&action_id))
-                };
+                    action_name = action_id.clone();
+                    item = gtk4::gio::MenuItem::new(Some(&entry.label), Some(&action_id));
+                }
                 if let Some(icon) = entry.icon.as_deref() {
                     // `ThemedIcon` rather than a parsed icon: nothing is looked up here,
                     // the surface resolves the name when it paints.
@@ -194,14 +270,22 @@ fn render_level<F>(
                 }
                 section.append_item(&item);
                 have_items = true;
+                rows.push(Row::Item {
+                    label: entry.label.clone(),
+                    icon: entry.icon.clone(),
+                    enabled: entry.enabled,
+                    checked: entry.checked.unwrap_or(false),
+                    action: format!("{GROUP}.{action_name}"),
+                });
             }
         }
     }
     flush(menu, &mut section, &mut have_items);
+    rows
 }
 
 /// A themed name, or a file icon when the config pointed at a path.
-fn icon_for(name: &str) -> gtk4::gio::Icon {
+pub fn icon_for(name: &str) -> gtk4::gio::Icon {
     if name.contains('/') || name.ends_with(".svg") || name.ends_with(".png") {
         gtk4::gio::FileIcon::new(&gtk4::gio::File::for_path(name)).into()
     } else {
@@ -212,7 +296,6 @@ fn icon_for(name: &str) -> gtk4::gio::Icon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gtk4::gio::prelude::*;
     use crate::menu::{exec::CommandSpec, ActionKind};
 
     fn leaf(label: &str, enabled: bool) -> MenuEntry {
@@ -244,19 +327,29 @@ mod tests {
     fn leaves_become_items_and_separators_become_section_seams() {
         let entries = vec![leaf("One", true), separator(), leaf("Two", false)];
         let rendered = render(&entries, |_| {});
-        assert_eq!(rendered.len(), 2);
+        assert_eq!(rendered.len(), 2, "both leaves kept their entries");
         let model = rendered.menu.upcast_ref::<gtk4::gio::MenuModel>();
-        assert_eq!(model.n_items(), 2, "two sections");
-        let first: Vec<String> = (0..model.n_items())
-            .filter_map(|i| model.item_link(i, "submenu"))
-            .flat_map(|sub| {
-                (0..sub.n_items()).filter_map(move |j| {
-                    sub.item_attribute_value(j, "label", None)
-                        .and_then(|v| v.str().map(|s| s.to_string()))
-                })
+        assert_eq!(model.n_items(), 2, "the separator became a section seam");
+        // The row tree is what a surface that draws its own rows sees; the model's
+        // sections are opaque from the outside, which is exactly why the tree exists.
+        let labels: Vec<String> = rendered
+            .rows()
+            .iter()
+            .map(|r| match r {
+                Row::Item { label, .. } => label.clone(),
+                Row::Separator => "|".to_string(),
+                Row::Heading(t) => t.clone(),
+                Row::Submenu { label, .. } => format!(">{label}"),
             })
             .collect();
-        assert_eq!(first, vec!["One".to_string(), "Two".to_string()]);
+        assert_eq!(
+            labels,
+            vec!["One".to_string(), "|".to_string(), "Two".to_string()]
+        );
+        assert!(rendered
+            .flattened()
+            .iter()
+            .any(|r| matches!(r, Row::Item { label, .. } if label == "Two")));
     }
 
     #[test]
@@ -279,13 +372,22 @@ mod tests {
             .expect("the action is registered");
         action.activate(None);
         assert_eq!(*hit.borrow(), vec!["Two".to_string()]);
-        assert_eq!(rendered.entry_of(plain).map(|e| e.label), Some("Two".to_string()));
+        assert_eq!(
+            rendered.entry_of(plain).map(|e| e.label),
+            Some("Two".to_string())
+        );
     }
 
     #[test]
     fn a_disabled_entry_is_registered_but_not_enabled() {
         let rendered = render(&[leaf("Greyed", false)], |_| {});
-        let name = rendered.by_action.keys().next().unwrap().strip_prefix("desk.").unwrap();
+        let name = rendered
+            .by_action
+            .keys()
+            .next()
+            .unwrap()
+            .strip_prefix("desk.")
+            .unwrap();
         let action = rendered.actions.lookup_action(name).unwrap();
         assert!(!action.is_enabled(), "greyed out, not hidden (§9.2)");
     }
@@ -352,21 +454,50 @@ mod tests {
         };
         let rendered = render(&[header, submenu], |_| {});
         assert_eq!(rendered.len(), 1, "a header carries no action");
-        let mut saw_submenu = false;
-        let model = rendered.menu.upcast_ref::<gtk4::gio::MenuModel>();
-        for i in 0..model.n_items() {
-            if let Some(sub) = model.item_link(i, "submenu") {
-                if sub
-                    .item_attribute_value(0, "label", None)
-                    .and_then(|v| v.str().map(|s| s.to_string()))
-                    .as_deref()
-                    == Some("Child")
-                {
-                    saw_submenu = true;
-                }
+        let rows = rendered.rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], Row::Heading("Section".into()));
+        match &rows[1] {
+            Row::Submenu { label, rows, .. } => {
+                assert_eq!(label, "Parent");
+                assert!(
+                    matches!(&rows[0], Row::Item { label, .. } if label == "Child"),
+                    "the child reached the row tree: {rows:?}"
+                );
             }
+            other => panic!("expected a submenu row, got {other:?}"),
         }
-        assert!(saw_submenu, "the child menu reached the model");
+        // The flat form names the submenu, because a window that cannot nest needs the
+        // heading the popover would have shown.
+        let flat: Vec<String> = rendered
+            .flattened()
+            .iter()
+            .map(|r| match r {
+                Row::Item { label, .. } => label.clone(),
+                Row::Heading(t) => t.clone(),
+                Row::Separator => "|".into(),
+                Row::Submenu { label, .. } => format!(">{label}"),
+            })
+            .collect();
+        assert_eq!(
+            flat,
+            vec![
+                "Section".to_string(),
+                "Parent".to_string(),
+                "Child".to_string()
+            ]
+        );
+        // GLib does answer for a real submenu link, and for a header's own label.
+        let model = rendered.menu.upcast_ref::<gtk4::gio::MenuModel>();
+        assert_eq!(
+            model.n_items(),
+            2,
+            "the heading is one section, the submenu another"
+        );
+        let heading = model
+            .item_attribute_value(0, "label", None)
+            .and_then(|v| v.str().map(String::from));
+        assert_eq!(heading.as_deref(), Some("Section"));
     }
 
     #[test]

@@ -64,7 +64,9 @@ pub fn ask_text(
 
     let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     buttons.set_halign(gtk4::Align::End);
-    let cancel = gtk4::Button::builder().label(i18n.tr("cancel", &[])).build();
+    let cancel = gtk4::Button::builder()
+        .label(i18n.tr("cancel", &[]))
+        .build();
     let ok = gtk4::Button::builder()
         .label(i18n.tr("ok", &[]))
         .css_classes(["suggested-action"])
@@ -110,12 +112,7 @@ pub fn ask_text(
 }
 
 /// A yes/no question — the permanent-delete confirmation (§9.7).
-pub fn confirm(
-    title: &str,
-    message: &str,
-    i18n: &I18n,
-    on_answer: impl FnOnce(bool) + 'static,
-) {
+pub fn confirm(title: &str, message: &str, i18n: &I18n, on_answer: impl FnOnce(bool) + 'static) {
     let slot = reply(on_answer);
     let window = dialog_window(title);
     let box_ = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
@@ -133,7 +130,9 @@ pub fn confirm(
     );
     let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     buttons.set_halign(gtk4::Align::End);
-    let cancel = gtk4::Button::builder().label(i18n.tr("cancel", &[])).build();
+    let cancel = gtk4::Button::builder()
+        .label(i18n.tr("cancel", &[]))
+        .build();
     let yes = gtk4::Button::builder()
         .label(i18n.tr("ok", &[]))
         .css_classes(["destructive-action"])
@@ -240,9 +239,15 @@ pub fn choose_app(
         };
         image.set_pixel_size(20);
         row_box.append(&image);
-        row_box.append(&gtk4::Label::builder().label(&choice.name).xalign(0.0).build());
+        row_box.append(
+            &gtk4::Label::builder()
+                .label(&choice.name)
+                .xalign(0.0)
+                .build(),
+        );
         row.set_child(Some(&row_box));
-        rows.borrow_mut().push((row.clone(), choice.name.to_lowercase()));
+        rows.borrow_mut()
+            .push((row.clone(), choice.name.to_lowercase()));
         {
             let slot = slot.clone();
             let win = window.clone();
@@ -271,7 +276,9 @@ pub fn choose_app(
         });
     }
 
-    let cancel = gtk4::Button::builder().label(i18n.tr("cancel", &[])).build();
+    let cancel = gtk4::Button::builder()
+        .label(i18n.tr("cancel", &[]))
+        .build();
     {
         let win = window.clone();
         cancel.connect_clicked(move |_| win.close());

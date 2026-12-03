@@ -152,7 +152,9 @@ fn subscribe_once(
 ) -> Result<()> {
     let stream = client.connect()?;
     let _ = stream.set_read_timeout(Some(READ_TICK));
-    let mut writer = stream.try_clone().map_err(|e| Error::io("clone socket", e))?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|e| Error::io("clone socket", e))?;
     let payload =
         serde_json::to_vec(&Request::Subscribe).map_err(|e| Error::other(e.to_string()))?;
     writer
@@ -274,14 +276,24 @@ mod tests {
         let slot = LatestSnapshot::default();
         assert!(slot.take().is_none());
         assert!(slot.store(state(1.0)), "an empty slot needs a wake");
-        assert!(!slot.store(state(2.0)), "a pending snapshot needs no second wake");
+        assert!(
+            !slot.store(state(2.0)),
+            "a pending snapshot needs no second wake"
+        );
         assert!(!slot.store(state(3.0)));
         assert_eq!(slot.dropped(), 2);
         let got = slot.take().expect("a snapshot");
         assert_eq!(got.zoom, 3.0, "the newest, not the first");
         assert!(slot.take().is_none());
-        assert!(slot.store(state(4.0)), "after draining, a wake is due again");
-        assert_eq!(slot.dropped(), 2, "the counter is cumulative, not per-drain");
+        assert!(
+            slot.store(state(4.0)),
+            "after draining, a wake is due again"
+        );
+        assert_eq!(
+            slot.dropped(),
+            2,
+            "the counter is cumulative, not per-drain"
+        );
     }
 
     #[test]

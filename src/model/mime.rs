@@ -48,9 +48,7 @@ pub fn icon_candidates(mime: &str) -> Vec<String> {
     push(Some(mime.replace('/', "-")));
 
     // 3. The generic category icon: `image-x-generic`, `text-x-generic`, …
-    push(
-        gtk4::gio::content_type_get_generic_icon_name(mime).map(|s| s.to_string()),
-    );
+    push(gtk4::gio::content_type_get_generic_icon_name(mime).map(|s| s.to_string()));
 
     // 4. Per-family fallbacks, then a catch-all, so the chain never ends empty.
     let family = mime.split('/').next().unwrap_or("");
@@ -94,7 +92,10 @@ pub fn launcher_candidates(entry_icon: Option<&str>) -> Vec<String> {
             out.push(i.to_string());
         }
     }
-    push_all(&mut out, ["application-x-desktop", "application-x-executable"]);
+    push_all(
+        &mut out,
+        ["application-x-desktop", "application-x-executable"],
+    );
     out
 }
 
@@ -142,9 +143,15 @@ mod tests {
 
     #[test]
     fn family_fallbacks_appear_for_their_own_family() {
-        assert!(icon_candidates("image/png").iter().any(|n| n == "image-x-generic"));
-        assert!(icon_candidates("video/mp4").iter().any(|n| n == "video-x-generic"));
-        assert!(icon_candidates("audio/ogg").iter().any(|n| n == "audio-x-generic"));
+        assert!(icon_candidates("image/png")
+            .iter()
+            .any(|n| n == "image-x-generic"));
+        assert!(icon_candidates("video/mp4")
+            .iter()
+            .any(|n| n == "video-x-generic"));
+        assert!(icon_candidates("audio/ogg")
+            .iter()
+            .any(|n| n == "audio-x-generic"));
         assert!(icon_candidates("application/gzip")
             .iter()
             .any(|n| n == "package-x-generic"));
@@ -152,7 +159,9 @@ mod tests {
 
     #[test]
     fn mime_slug_is_always_a_candidate() {
-        assert!(icon_candidates("application/pdf").iter().any(|n| n == "application-pdf"));
+        assert!(icon_candidates("application/pdf")
+            .iter()
+            .any(|n| n == "application-pdf"));
     }
 
     #[test]

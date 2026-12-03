@@ -131,12 +131,16 @@ mod tests {
     #[test]
     fn columns_below_one_are_a_typo_not_a_hang() {
         let g = Grid::new(0, [10, 10], [0, 0]);
-        assert_eq!(g.slot_centre((0.0, 0.0), 3), (30, -30));
+        assert_eq!(g.columns, 1, "zero columns is a typo for one");
+        assert_eq!(
+            g.slot_centre((0.0, 0.0), 3),
+            (0, -30),
+            "one column stacks downward"
+        );
     }
 
     #[test]
     fn reanchor_keeps_the_top_edge() {
-        let g = Grid::default();
         let centre = (100, -40);
         let big = Grid::centre_to_topleft(centre, (96, 78));
         let moved = Grid::reanchor(centre, (96, 78), (48, 60));
@@ -178,7 +182,6 @@ mod tests {
             cx in -20000i32..20000, cy in -20000i32..20000,
             w1 in 1i32..4000, h1 in 1i32..4000, w2 in 1i32..4000, h2 in 1i32..4000,
         ) {
-            let g = Grid::default();
             let c = (cx, cy);
             let anchored = Grid::reanchor(c, (w1, h1), (w2, h2));
             prop_assert_eq!(

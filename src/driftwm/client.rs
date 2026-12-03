@@ -68,10 +68,7 @@ impl Client {
 
     pub(crate) fn connect(&self) -> Result<UnixStream> {
         UnixStream::connect(&self.socket).map_err(|e| {
-            Error::NoSession(format!(
-                "cannot connect to {}: {e}",
-                self.socket.display()
-            ))
+            Error::NoSession(format!("cannot connect to {}: {e}", self.socket.display()))
         })
     }
 
@@ -84,7 +81,9 @@ impl Client {
         let _ = stream.set_read_timeout(Some(self.timeout));
         let payload = serde_json::to_vec(req).map_err(|e| Error::other(e.to_string()))?;
         let mut reader = {
-            let mut s = stream.try_clone().map_err(|e| Error::io("clone socket", e))?;
+            let mut s = stream
+                .try_clone()
+                .map_err(|e| Error::io("clone socket", e))?;
             s.write_all(&payload)
                 .and_then(|()| s.write_all(b"\n"))
                 .map_err(|e| Error::io("send driftwm request", e))?;
@@ -112,7 +111,9 @@ impl Client {
     pub fn state(&self) -> Result<StateInfo> {
         match self.call(&Request::State)? {
             Response::State(info) => Ok(*info),
-            other => Err(Error::Driftwm(format!("expected a State reply, got {other:?}"))),
+            other => Err(Error::Driftwm(format!(
+                "expected a State reply, got {other:?}"
+            ))),
         }
     }
 
@@ -129,7 +130,9 @@ impl Client {
                 output,
                 canvas: canvas.map(|CanvasPoint { x, y }| (x, y)),
             }),
-            other => Err(Error::Driftwm(format!("expected a Cursor reply, got {other:?}"))),
+            other => Err(Error::Driftwm(format!(
+                "expected a Cursor reply, got {other:?}"
+            ))),
         }
     }
 
@@ -156,7 +159,9 @@ impl Client {
             to: None,
         })? {
             Response::Position { x, y } => Ok((x, y)),
-            other => Err(Error::Driftwm(format!("expected a Position reply, got {other:?}"))),
+            other => Err(Error::Driftwm(format!(
+                "expected a Position reply, got {other:?}"
+            ))),
         }
     }
 
@@ -174,7 +179,9 @@ impl Client {
             to: None,
         })? {
             Response::Size { width, height } => Ok((width, height)),
-            other => Err(Error::Driftwm(format!("expected a Size reply, got {other:?}"))),
+            other => Err(Error::Driftwm(format!(
+                "expected a Size reply, got {other:?}"
+            ))),
         }
     }
 
@@ -185,7 +192,9 @@ impl Client {
     pub fn focused(&self) -> Result<Option<FocusedWindow>> {
         match self.call(&Request::Focus(None))? {
             Response::Focused(w) => Ok(w),
-            other => Err(Error::Driftwm(format!("expected a Focused reply, got {other:?}"))),
+            other => Err(Error::Driftwm(format!(
+                "expected a Focused reply, got {other:?}"
+            ))),
         }
     }
 
@@ -208,14 +217,18 @@ impl Client {
     pub fn camera(&self) -> Result<(f64, f64)> {
         match self.call(&Request::Camera(None))? {
             Response::Camera { x, y } => Ok((x, y)),
-            other => Err(Error::Driftwm(format!("expected a Camera reply, got {other:?}"))),
+            other => Err(Error::Driftwm(format!(
+                "expected a Camera reply, got {other:?}"
+            ))),
         }
     }
 
     pub fn zoom(&self) -> Result<f64> {
         match self.call(&Request::Zoom(None))? {
             Response::Zoom(z) => Ok(z),
-            other => Err(Error::Driftwm(format!("expected a Zoom reply, got {other:?}"))),
+            other => Err(Error::Driftwm(format!(
+                "expected a Zoom reply, got {other:?}"
+            ))),
         }
     }
 
@@ -226,7 +239,9 @@ impl Client {
             delete: false,
         })? {
             Response::Bookmarks(map) => Ok(map),
-            other => Err(Error::Driftwm(format!("expected a Bookmarks reply, got {other:?}"))),
+            other => Err(Error::Driftwm(format!(
+                "expected a Bookmarks reply, got {other:?}"
+            ))),
         }
     }
 
@@ -238,7 +253,9 @@ impl Client {
             delete: false,
         })? {
             Response::Bookmark { x, y } => Ok((x, y)),
-            other => Err(Error::Driftwm(format!("expected a Bookmark reply, got {other:?}"))),
+            other => Err(Error::Driftwm(format!(
+                "expected a Bookmark reply, got {other:?}"
+            ))),
         }
     }
 

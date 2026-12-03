@@ -27,13 +27,13 @@ use crate::error::{Error, Result};
 use crate::fs::{actions, clip, paste, watcher};
 use crate::ipc::service::StatusHandle;
 use crate::ipc::{Command, Service};
-use crate::ui::AppIdGuard;
 use crate::menu::{self, builtin::Builtin, render, ActionKind, MenuEntry, MenuKind, Visibility};
 use crate::model::grid::{Grid, Point, Size};
 use crate::model::item::DesktopItem;
 use crate::model::position::PositionStore;
 use crate::model::size::IconSize;
 use crate::model::store;
+use crate::ui::AppIdGuard;
 use crate::ui::{self, dialogs, i18n::I18n, icon_window::IconWindow, menus, Bridge, UiInbound};
 
 /// The title of the 1×1 surface a canvas menu anchors to; the core resolves its driftwm
@@ -141,14 +141,21 @@ impl Core {
         let setting = lang.unwrap_or(&cfg.desktop.lang);
         i18n.set_lang(&crate::ui::i18n::detect(setting));
 
-        let items = store::index(&store::scan(&paths.desktop_dir, cfg.desktop.show_hidden, &i18n.lang()));
+        let items = store::index(&store::scan(
+            &paths.desktop_dir,
+            cfg.desktop.show_hidden,
+            i18n.lang(),
+        ));
         let positions = PositionStore::load(&paths.state);
         let grid = Grid::new(cfg.grid.columns, cfg.grid.spacing, cfg.grid.origin);
 
         let client = match Client::from_env() {
             Ok(c) if c.exists() => Some(c),
             Ok(c) => {
-                tracing::warn!("no compositor at {}; icons will not be placed", c.socket_path().display());
+                tracing::warn!(
+                    "no compositor at {}; icons will not be placed",
+                    c.socket_path().display()
+                );
                 None
             }
             Err(e) => {
@@ -279,7 +286,8 @@ impl Core {
                 continue;
             }
             let weak = core_weak();
-            let on_event = Rc::new(move |ev| with_core(&weak, move |core| core.on_widget_event(ev)));
+            let on_event =
+                Rc::new(move |ev| with_core(&weak, move |core| core.on_widget_event(ev)));
             let window = Rc::new(IconWindow::new(item, &self.view_for(item), on_event));
             // The window title is the join key between our item and the compositor's
             // `WindowInfo`, so it is the file name and nothing prettier.
@@ -307,17 +315,21 @@ impl Core {
         use ui::icon_window::WidgetEvent as Ev;
         match ev {
             Ev::Activated { name, double } => self.activate(&name, double),
-            Ev::ContextMenu { name, screen } => {
-                self.open_menu(Root::Icon, Some(name), Some([screen.0 as f64, screen.1 as f64]))
-            }
+            Ev::ContextMenu { name, screen } => self.open_menu(
+                Root::Icon,
+                Some(name),
+                Some([screen.0 as f64, screen.1 as f64]),
+            ),
             Ev::DragBegin { name } => {
                 if let Some(window) = self.window_for(&name) {
                     window.begin_move();
                 }
             }
             Ev::DragExport { name } => {
-                if let Some(item) = self.items.get(&name) {
-                    self.clipboard_offer(&[item.path.clone()], false);
+                // Offer what the surface is holding, which is the path the drag started
+                // on even if the scan has since replaced the item behind it.
+                if let Some(window) = self.window_for(&name) {
+                    self.clipboard_offer(&[window.path().to_path_buf()], false);
                 }
             }
             Ev::Hover { name, hovered } => {
@@ -338,7 +350,10 @@ impl Core {
 
         let pid = std::process::id();
         let ours = Client::our_windows(&state, ui::AppId::Icon.id(), pid);
-        self.reported = ours.iter().map(|w| (w.id, (w.position[0], w.position[1]))).collect();
+        self.reported = ours
+            .iter()
+            .map(|w| (w.id, (w.position[0], w.position[1])))
+            .collect();
         for w in &ours {
             // The title is the item name; an unknown title is a window we no longer have
             // an item for, and the compositor will close it when it is destroyed.
@@ -346,7 +361,10 @@ impl Core {
                 self.win_ids.insert(w.title.clone(), w.id);
             }
         }
-        self.anchor_id = ours.iter().find(|w| w.title == MENU_ANCHOR_TITLE).map(|w| w.id);
+        self.anchor_id = ours
+            .iter()
+            .find(|w| w.title == MENU_ANCHOR_TITLE)
+            .map(|w| w.id);
 
         for w in &ours {
             if w.title == MENU_ANCHOR_TITLE {
@@ -382,7 +400,9 @@ impl Core {
     /// Push every item onto the canvas: a remembered cell if we have one, otherwise the
     /// first free slot next to the ones already taken (§5.3).
     fn place_all(&mut self) {
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let mut taken: HashSet<Point> = HashSet::new();
         let mut jobs: Vec<(String, u64, Point, Size)> = Vec::new();
 
@@ -413,7 +433,11 @@ impl Core {
             // A gesture in flight owns the window: asking again mid-drag fights the grab,
             // so a pending mismatch is left for the next snapshot to resolve.
             if let Some(wanted) = already_asked {
-                if off(self.reported.get(&id).copied().unwrap_or(wanted), wanted, TOLERANCE) {
+                if off(
+                    self.reported.get(&id).copied().unwrap_or(wanted),
+                    wanted,
+                    TOLERANCE,
+                ) {
                     continue;
                 }
             }
@@ -489,11 +513,16 @@ impl Core {
             }
             Command::Paste => self.paste(),
             Command::Copy { names, cut } => {
-                let paths: Vec<PathBuf> =
-                    names.iter().filter_map(|n| self.items.get(n)).map(|i| i.path.clone()).collect();
+                let paths: Vec<PathBuf> = names
+                    .iter()
+                    .filter_map(|n| self.items.get(n))
+                    .map(|i| i.path.clone())
+                    .collect();
                 self.clipboard_offer(&paths, cut);
             }
-            Command::IconSize { name, size } => self.icon_size_command(name.as_deref(), size.as_deref()),
+            Command::IconSize { name, size } => {
+                self.icon_size_command(name.as_deref(), size.as_deref())
+            }
             Command::Launch { name, action } => self.launch(&name, action.as_deref()),
             Command::MoveTo { name, at } => {
                 if self.items.contains_key(&name) {
@@ -576,7 +605,9 @@ impl Core {
     // ------------------------------------------------------------------ item actions
 
     fn activate(&mut self, name: &str, _double: bool) {
-        let Some(item) = self.items.get(name).cloned() else { return };
+        let Some(item) = self.items.get(name).cloned() else {
+            return;
+        };
         let debounce = std::time::Duration::from_millis(self.cfg.desktop.launch_debounce_ms.max(1));
         match actions::launch(&item, &mut self.latches, debounce) {
             Ok(true) => {
@@ -605,7 +636,11 @@ impl Core {
     }
 
     fn rescan(&mut self) {
-        let items = store::index(&store::scan(&self.paths.desktop_dir, self.cfg.desktop.show_hidden, &self.i18n.lang()));
+        let items = store::index(&store::scan(
+            &self.paths.desktop_dir,
+            self.cfg.desktop.show_hidden,
+            self.i18n.lang(),
+        ));
         self.items = items;
         self.sync_windows();
         self.place_all();
@@ -619,9 +654,8 @@ impl Core {
         names.sort_by(|a, b| {
             let ia = &self.items[*a];
             let ib = &self.items[*b];
-            (ia.kind == crate::model::item::ItemKind::Directory).cmp(
-                &(ib.kind == crate::model::item::ItemKind::Directory),
-            )
+            (ia.kind == crate::model::item::ItemKind::Directory)
+                .cmp(&(ib.kind == crate::model::item::ItemKind::Directory))
         });
         // The grid is camera-anchored, so a rearrange follows the view rather than resetting
         // it: the top-left slot stays where the first icon already is.
@@ -648,7 +682,9 @@ impl Core {
     // ------------------------------------------------------------------ clipboard
 
     fn clipboard_offer(&mut self, paths: &[PathBuf], cut: bool) {
-        let Some(display) = gtk4::gdk::Display::default() else { return };
+        let Some(display) = gtk4::gdk::Display::default() else {
+            return;
+        };
         let clipboard = gtk4::gdk::Display::clipboard(&display);
         if let Err(e) = clip::offer(&clipboard, paths, cut) {
             tracing::warn!("{e}");
@@ -656,7 +692,9 @@ impl Core {
     }
 
     fn paste(&mut self) {
-        let Some(display) = gtk4::gdk::Display::default() else { return };
+        let Some(display) = gtk4::gdk::Display::default() else {
+            return;
+        };
         let clipboard = gtk4::gdk::Display::clipboard(&display);
         if !clip::ClipState::of(&clipboard).pasteable() {
             tracing::debug!("the clipboard holds nothing the desktop can take");
@@ -678,8 +716,14 @@ impl Core {
                 self.run_plan(plan);
             }
             clip::ClipContent::Image { bytes, mime } => {
-                let suggestion = paste::suggestion(&clip::ClipContent::Image { bytes: vec![], mime: mime.clone() }, &self.i18n)
-                    .unwrap_or_else(|| "Image.png".into());
+                let suggestion = paste::suggestion(
+                    &clip::ClipContent::Image {
+                        bytes: vec![],
+                        mime: mime.clone(),
+                    },
+                    &self.i18n,
+                )
+                .unwrap_or_else(|| "Image.png".into());
                 let weak = core_weak();
                 dialogs::ask_text(
                     &self.i18n.tr("paste", &[]),
@@ -689,7 +733,13 @@ impl Core {
                     move |name| {
                         if let Some(name) = name {
                             with_core(&weak, move |core| {
-                                let plan = paste::plan_bytes(bytes.clone(), &mime, &core.paths.desktop_dir, &name, &|p| p.exists());
+                                let plan = paste::plan_bytes(
+                                    bytes.clone(),
+                                    &mime,
+                                    &core.paths.desktop_dir,
+                                    &name,
+                                    &|p| p.exists(),
+                                );
                                 core.run_plan(plan);
                             });
                         }
@@ -707,7 +757,12 @@ impl Core {
                     move |name| {
                         if let Some(name) = name {
                             with_core(&weak, move |core| {
-                                let plan = paste::plan_text(text.clone(), &core.paths.desktop_dir, &name, &|p| p.exists());
+                                let plan = paste::plan_text(
+                                    text.clone(),
+                                    &core.paths.desktop_dir,
+                                    &name,
+                                    &|p| p.exists(),
+                                );
                                 core.run_plan(plan);
                             });
                         }
@@ -738,9 +793,17 @@ impl Core {
         for path in written {
             if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
                 if self.positions.position(&name).is_none() {
-                    let taken: HashSet<Point> = self.items.keys().filter_map(|n| self.positions.position(n)).collect();
+                    let taken: HashSet<Point> = self
+                        .items
+                        .keys()
+                        .filter_map(|n| self.positions.position(n))
+                        .collect();
                     let slot = self.grid.first_free_slot(self.camera, &taken);
-                    self.positions.set_position(&name, self.grid.slot_centre(self.camera, slot), None);
+                    self.positions.set_position(
+                        &name,
+                        self.grid.slot_centre(self.camera, slot),
+                        None,
+                    );
                 }
             }
         }
@@ -753,7 +816,9 @@ impl Core {
     fn open_menu(&mut self, root: Root, name: Option<String>, screen: Option<[f64; 2]>) {
         self.menus.close_all();
         let item = name.as_ref().and_then(|n| self.items.get(n));
-        let is_dir = item.map(|i| i.kind == crate::model::item::ItemKind::Directory).unwrap_or(false);
+        let is_dir = item
+            .map(|i| i.kind == crate::model::item::ItemKind::Directory)
+            .unwrap_or(false);
         let visibility = match item {
             Some(_) => Visibility::for_item(is_dir),
             None => Visibility::default(),
@@ -798,7 +863,7 @@ impl Core {
         let surface = if self.cfg.menu.show_icons {
             menus::popup_popover(&self.anchor, model, &rendered.actions)
         } else {
-            menus::popup_free(model, &rendered.actions)
+            menus::popup_free(&rendered)
         };
         // The model and the action group must outlive this call; GTK holds the widgets, we
         // hold the `Rendered` that owns them.
@@ -836,7 +901,10 @@ impl Core {
 
     /// The output the camera is on, which is the one a `%output` names.
     fn active_output(&self) -> Option<&OutputInfo> {
-        self.outputs.iter().find(|o| o.active).or_else(|| self.outputs.first())
+        self.outputs
+            .iter()
+            .find(|o| o.active)
+            .or_else(|| self.outputs.first())
     }
 
     fn run_entry(&mut self, entry: MenuEntry, target: Option<String>) {
@@ -870,7 +938,10 @@ impl Core {
                 None => self.error(&format!("{id} is not installed")),
             },
             ActionKind::OpenWith { id } => {
-                let Some(path) = target.and_then(|n| self.items.get(&n)).map(|i| i.path.clone()) else {
+                let Some(path) = target
+                    .and_then(|n| self.items.get(&n))
+                    .map(|i| i.path.clone())
+                else {
                     return;
                 };
                 if let Err(e) = actions::open_with_app(&path, &id) {
@@ -906,7 +977,7 @@ impl Core {
                 Ok(p) => self.after_create(&p),
                 Err(e) => self.error(&e.to_string()),
             },
-            Builtin::NewLauncher => self.error(&"New Launcher needs a command line: `driftwm-desktop launch <name>` writes one from a .desktop file"),
+            Builtin::NewLauncher => self.error("New Launcher needs a command line: `driftwm-desktop launch <name>` writes one from a .desktop file"),
             Builtin::Paste => self.paste(),
             Builtin::Refresh => self.rescan(),
             Builtin::RearrangeIcons | Builtin::SortByName => self.rearrange(),
@@ -1069,7 +1140,7 @@ impl Core {
             Builtin::ReloadWindow => {
                 if let Some(name) = target {
                     if self.items.contains_key(&name) {
-                        self.items = store::index(&store::scan(&self.paths.desktop_dir, self.cfg.desktop.show_hidden, &self.i18n.lang()));
+                        self.items = store::index(&store::scan(&self.paths.desktop_dir, self.cfg.desktop.show_hidden, self.i18n.lang()));
                         if let Some(item) = self.items.get(&name) {
                             let item = item.clone();
                             if let Some(window) = self.window_for(&name) {
@@ -1103,14 +1174,22 @@ impl Core {
     }
 
     fn rename(&mut self, name: &str, typed: &str) {
-        let Some(item) = self.items.get(name) else { return };
+        let Some(item) = self.items.get(name) else {
+            return;
+        };
         let from = item.path.clone();
         match actions::rename(&from, typed) {
             Ok(to) => {
                 // The position belongs to the file, not to its name.
                 if let Some(centre) = self.positions.position(name) {
                     let size = self.positions.size_of_window(name);
-                    self.positions.set_position(&to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), centre, size);
+                    self.positions.set_position(
+                        &to.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        centre,
+                        size,
+                    );
                     self.positions.forget(name);
                 }
                 self.latches.forget(&from);
@@ -1127,7 +1206,8 @@ impl Core {
             if self.positions.position(&name).is_none() {
                 let taken: HashSet<Point> = self.positions_all();
                 let slot = self.grid.first_free_slot(self.camera, &taken);
-                self.positions.set_position(&name, self.grid.slot_centre(self.camera, slot), None);
+                self.positions
+                    .set_position(&name, self.grid.slot_centre(self.camera, slot), None);
                 self.save_positions();
             }
             self.place_all();
@@ -1156,6 +1236,7 @@ impl Core {
             "camera": [self.camera.0, self.camera.1],
             "zoom": self.zoom,
             "outputs": self.outputs.iter().map(|o| o.name.clone()).collect::<Vec<_>>(),
+            "output": self.active_output().map(|o| o.name.clone()),
             "compositor": self.client.as_ref().map(|c| c.socket_path().to_string_lossy().into_owned()),
             "dropped_snapshots": self.snapshot.dropped(),
             "queued": self.bridge.queued(),
@@ -1178,10 +1259,12 @@ fn open_with_choices(item: &DesktopItem) -> Vec<dialogs::AppChoice> {
             })
         })
         .collect();
-    rows.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    rows.sort_by_key(|a| a.name.to_lowercase());
     // The default handler first: the list is a chooser, and the obvious answer should be
     // at the top.
-    if let Some(default) = gtk4::gio::AppInfo::default_for_type(&item.mime, true).and_then(|a| a.id()) {
+    if let Some(default) =
+        gtk4::gio::AppInfo::default_for_type(&item.mime, true).and_then(|a| a.id())
+    {
         let default = default.to_string();
         if let Some(at) = rows.iter().position(|r| r.id == default) {
             let row = rows.remove(at);
@@ -1200,13 +1283,16 @@ fn launch_key(item: &DesktopItem) -> String {
 }
 
 /// Start the desktop and run until the bus, a menu or the compositor asks us to stop.
-pub fn run(args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Result<()> {
+pub fn run(_args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Result<()> {
     ui::init()?;
     let (cfg, existed) = ConfigFile::load(&paths.config)?;
     if existed {
         tracing::info!("using {}", paths.config.display());
     } else {
-        tracing::info!("no config at {}, using the built-in menus", paths.config.display());
+        tracing::info!(
+            "no config at {}, using the built-in menus",
+            paths.config.display()
+        );
     }
     for p in cfg.validate() {
         // Report at startup the same way `config check` does, then carry on without them.
@@ -1217,16 +1303,23 @@ pub fn run(args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Resul
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         let flag = Arc::clone(&stop);
-        let id = signal_hook::flag::register(signal, flag)
+        // A `flag` registration is permanent and its id is `Copy`, which is exactly what
+        // we want: SIGINT stays a request to save and quit for the life of the process,
+        // never the default hard kill that would lose the layout.
+        signal_hook::flag::register(signal, flag)
             .map_err(|e| Error::other(format!("install a signal handler: {e}")))?;
-        // The id is deliberately leaked: unbinding on drop would leave SIGINT at its
-        // default, which is a hard kill with no chance to save positions.
-        std::mem::forget(id);
     }
 
     let main_loop = gtk4::glib::MainLoop::new(None, false);
     let (bridge, _runner) = ui::UiRunner::new(4096)?;
-    let core = Core::new(main_loop.clone(), paths, cfg, Some(&lang), bridge.clone(), Arc::clone(&stop))?;
+    let core = Core::new(
+        main_loop.clone(),
+        paths,
+        cfg,
+        Some(&lang),
+        bridge.clone(),
+        Arc::clone(&stop),
+    )?;
 
     ui::set_inbound_handler(move |batch| {
         let weak = core_weak();
@@ -1244,7 +1337,8 @@ pub fn run(args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Resul
                                     core.cfg.grid.spacing,
                                     core.cfg.grid.origin,
                                 );
-                                core.i18n.set_lang(&crate::ui::i18n::detect(&core.cfg.desktop.lang));
+                                core.i18n
+                                    .set_lang(&crate::ui::i18n::detect(&core.cfg.desktop.lang));
                                 core.sync_windows();
                                 core.place_all();
                                 tracing::info!("config reloaded");
@@ -1257,7 +1351,10 @@ pub fn run(args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Resul
                 }
                 UiInbound::Command(cmd) => with_core(&weak, move |core| core.on_command(cmd)),
                 UiInbound::ChildExited { id, ok } => {
-                    tracing::debug!("child {id} exited {}", if ok { "cleanly" } else { "with an error" });
+                    tracing::debug!(
+                        "child {id} exited {}",
+                        if ok { "cleanly" } else { "with an error" }
+                    );
                 }
             }
         }

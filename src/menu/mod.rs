@@ -24,13 +24,21 @@ pub enum ActionKind {
     /// A `exec` / `argv` line from the config, run detached (§9.4).
     Command(exec::CommandSpec),
     /// Launch an installed `.desktop` entry by its id.
-    LaunchApp { id: String },
+    LaunchApp {
+        id: String,
+    },
     /// Open the target item with one specific application.
-    OpenWith { id: String },
+    OpenWith {
+        id: String,
+    },
     /// Move the camera to a driftwm bookmark.
-    GoToBookmark { name: String },
+    GoToBookmark {
+        name: String,
+    },
     /// Open a folder (desktop subdirs, `open_in`).
-    OpenPath { path: PathBuf },
+    OpenPath {
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -129,7 +137,14 @@ pub struct BuildContext<'a> {
 /// of the menu survives, which is what "strict and local" means (§9.1).
 pub fn build(root: Root, ctx: &BuildContext<'_>) -> (Vec<MenuEntry>, Vec<ValidationError>) {
     let mut errs = Vec::new();
-    let entries = build_level(root.key(), ctx.spec.entries(root), 1, &mut vec![root.key().to_string()], ctx, &mut errs);
+    let entries = build_level(
+        root.key(),
+        ctx.spec.entries(root),
+        1,
+        &mut vec![root.key().to_string()],
+        ctx,
+        &mut errs,
+    );
     (entries, errs)
 }
 
@@ -144,20 +159,17 @@ fn build_level(
     let mut out: Vec<MenuEntry> = Vec::new();
     for (i, e) in entries.iter().enumerate() {
         let at = format!("{path}[{i}]");
-        match build_entry(&at, e, depth, stack, ctx, errs) {
-            Some(entry) => {
-                let is_launch_row = matches!(
-                    &entry.kind,
-                    MenuKind::Leaf(ActionKind::Builtin(Builtin::Launch | Builtin::Open))
-                );
-                let insert_actions_after = is_launch_row && ctx.visibility.has_item;
-                out.push(entry);
-                if insert_actions_after {
-                    // A launcher's own [Desktop Action …] rows, unconfigured (§9.7).
-                    out.extend(launcher_actions(&at, ctx));
-                }
+        if let Some(entry) = build_entry(&at, e, depth, stack, ctx, errs) {
+            let is_launch_row = matches!(
+                &entry.kind,
+                MenuKind::Leaf(ActionKind::Builtin(Builtin::Launch | Builtin::Open))
+            );
+            let insert_actions_after = is_launch_row && ctx.visibility.has_item;
+            out.push(entry);
+            if insert_actions_after {
+                // A launcher's own [Desktop Action …] rows, unconfigured (§9.7).
+                out.extend(launcher_actions(&at, ctx));
             }
-            None => {}
         }
     }
     collapse_separators(&mut out);
@@ -170,7 +182,10 @@ fn collapse_separators(entries: &mut Vec<MenuEntry>) {
     let mut i = 0;
     while i < entries.len() {
         let sep = entries[i].is_separator();
-        let next_sep = entries.get(i + 1).map(|e| e.is_separator()).unwrap_or(false);
+        let next_sep = entries
+            .get(i + 1)
+            .map(|e| e.is_separator())
+            .unwrap_or(false);
         if sep && (i == 0 || next_sep) {
             entries.remove(i);
             continue;
@@ -193,7 +208,10 @@ fn build_entry(
     if depth > ctx.spec.menu.max_depth {
         errs.push(ValidationError {
             path: at.into(),
-            message: format!("depth {depth} exceeds [menu] max_depth {}", ctx.spec.menu.max_depth),
+            message: format!(
+                "depth {depth} exceeds [menu] max_depth {}",
+                ctx.spec.menu.max_depth
+            ),
         });
         return None;
     }
@@ -201,11 +219,18 @@ fn build_entry(
         return None;
     }
     let enabled = eval_condition(e.enabled.as_deref(), ctx.visibility, true);
-    let label = resolve_label(e.label.as_ref(), ctx.i18n, e.action.as_deref(), e.menu.as_deref());
-    let icon = e
-        .icon
-        .clone()
-        .or_else(|| e.action.as_deref().and_then(Builtin::parse).map(|b| Builtin::icon(b).to_string()));
+    let label = resolve_label(
+        e.label.as_ref(),
+        ctx.i18n,
+        e.action.as_deref(),
+        e.menu.as_deref(),
+    );
+    let icon = e.icon.clone().or_else(|| {
+        e.action
+            .as_deref()
+            .and_then(Builtin::parse)
+            .map(|b| Builtin::icon(b).to_string())
+    });
 
     let kind = if e.separator {
         MenuKind::Separator
@@ -248,7 +273,11 @@ fn build_entry(
         Some(b) if b.is_size_radio() => {
             let wanted = size_of_action(b)?;
             let applies_all = b.id().contains("_all_");
-            Some(if applies_all { true } else { wanted == ctx.current_size })
+            Some(if applies_all {
+                true
+            } else {
+                wanted == ctx.current_size
+            })
         }
         _ => None,
     };
@@ -302,7 +331,7 @@ fn expand_submenu(
         return None;
     };
     let child_path = format!("menus.{target}");
-    if stack.iter().any(|s| *s == child_path) {
+    if stack.contains(&child_path) {
         errs.push(ValidationError {
             path: at.into(),
             message: format!("menu = \"{target}\": submenu cycle"),
@@ -323,7 +352,7 @@ fn resolve_label(
     action: Option<&str>,
     menu: Option<&str>,
 ) -> String {
-    if let Some(l) = label.and_then(|l| l.resolve(&i18n.lang())) {
+    if let Some(l) = label.and_then(|l| l.resolve(i18n.lang())) {
         return l.to_string();
     }
     if let Some(a) = action {
@@ -343,8 +372,12 @@ fn resolve_label(
 /// The `<.desktop Actions>` rows of the icon menu: one leaf per action the entry
 /// declares, in the entry's own order.
 fn launcher_actions(at: &str, ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
-    let Some(item) = ctx.item else { return Vec::new() };
-    let Some(launcher) = item.launcher.as_ref() else { return Vec::new() };
+    let Some(item) = ctx.item else {
+        return Vec::new();
+    };
+    let Some(launcher) = item.launcher.as_ref() else {
+        return Vec::new();
+    };
     if launcher.actions.is_empty() {
         return Vec::new();
     }
@@ -359,14 +392,21 @@ fn launcher_actions(at: &str, ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
     for a in &launcher.actions {
         let spec = exec::CommandSpec {
             exec: a.exec.clone(),
-            argv: if a.argv.is_empty() { None } else { Some(a.argv.clone()) },
+            argv: if a.argv.is_empty() {
+                None
+            } else {
+                Some(a.argv.clone())
+            },
             cwd: None,
             timeout_sec: 10,
         };
         out.push(MenuEntry {
             path: format!("{at}.actions.{}", a.id),
             label: a.name.clone(),
-            icon: a.icon.clone().or_else(|| Some(item.icon_candidates[0].clone())),
+            icon: a
+                .icon
+                .clone()
+                .or_else(|| Some(item.icon_candidates[0].clone())),
             kind: MenuKind::Leaf(ActionKind::Command(spec)),
             enabled: true,
             checked: None,
@@ -386,6 +426,14 @@ mod tests {
     use crate::config::default::MENU_DEFAULT;
     use crate::config::menu_spec::ConfigFile;
     use std::path::Path;
+
+    /// The machine's locale is not part of any assertion here: these tests read English,
+    /// so they ask for English.
+    fn english() -> I18n {
+        let mut i = I18n::load(None);
+        i.set_lang("en");
+        i
+    }
 
     fn spec(text: &str) -> ConfigFile {
         ConfigFile::from_toml_str(text, Path::new("<test>")).unwrap()
@@ -419,7 +467,7 @@ mod tests {
 
     #[test]
     fn the_default_desktop_menu_builds_without_errors() {
-        let i18n = I18n::load(None);
+        let i18n = english();
         let cfg = spec(MENU_DEFAULT);
         let c = ctx(&cfg, &i18n, Visibility::default());
         let (entries, errs) = build(Root::Desktop, &c);
@@ -433,13 +481,16 @@ mod tests {
         assert!(!entries.first().unwrap().is_separator());
         assert!(!entries.last().unwrap().is_separator());
         for w in entries.windows(2) {
-            assert!(!(w[0].is_separator() && w[1].is_separator()), "double separator");
+            assert!(
+                !(w[0].is_separator() && w[1].is_separator()),
+                "double separator"
+            );
         }
     }
 
     #[test]
     fn labels_follow_the_locale() {
-        let mut i18n = I18n::load(None);
+        let mut i18n = english();
         i18n.set_lang("pl");
         let cfg = spec(MENU_DEFAULT);
         let c = ctx(&cfg, &i18n, Visibility::default());
@@ -449,7 +500,7 @@ mod tests {
 
     #[test]
     fn an_unknown_action_drops_only_itself() {
-        let i18n = I18n::load(None);
+        let i18n = english();
         let cfg = spec(
             r#"
 [[desktop_menu]]
@@ -469,7 +520,7 @@ action = "quit"
 
     #[test]
     fn when_hides_a_row_and_enabled_greys_it_out() {
-        let i18n = I18n::load(None);
+        let i18n = english();
         let cfg = spec(
             r#"
 [[desktop_menu]]
@@ -491,16 +542,23 @@ when = "dir"
         assert!(!entries[0].enabled, "paste is greyed, not hidden");
 
         // Item scope with a clipboard full of URIs.
-        let v = Visibility { clip: true, is_file: true, has_item: true, ..Default::default() };
+        let v = Visibility {
+            clip: true,
+            is_file: true,
+            has_item: true,
+            ..Default::default()
+        };
         let c = ctx(&cfg, &i18n, v);
         let (entries, _) = build(Root::Desktop, &c);
-        assert_eq!(labels(&entries), vec!["Paste", "Rename"]);
+        // `Rename…` with the ellipsis, as the shipped English catalogue spells it: the row
+        // opens a dialog, and PLAN §12 writes it the same way.
+        assert_eq!(labels(&entries), vec!["Paste", "Rename…"]);
         assert!(entries[0].enabled);
     }
 
     #[test]
     fn separators_collapse_around_a_dropped_row() {
-        let i18n = I18n::load(None);
+        let i18n = english();
         let cfg = spec(
             r#"
 [[desktop_menu]]
@@ -522,7 +580,7 @@ action = "quit"
 
     #[test]
     fn size_rows_are_checked_against_the_scope_size() {
-        let i18n = I18n::load(None);
+        let i18n = english();
         let cfg = spec(
             r#"
 [[icon_menu]]
@@ -548,7 +606,7 @@ action = "icon_size_all_md"
 
     #[test]
     fn a_named_submenu_recurses_and_a_cycle_stops() {
-        let i18n = I18n::load(None);
+        let i18n = english();
         let cfg = spec(
             r#"
 [[desktop_menu]]
@@ -574,7 +632,7 @@ menu = "one"
 
     #[test]
     fn a_header_entry_has_no_action() {
-        let i18n = I18n::load(None);
+        let i18n = english();
         let cfg = spec("[[desktop_menu]]\nlabel = \"Section header\"\n");
         let c = ctx(&cfg, &i18n, Visibility::default());
         let (entries, errs) = build(Root::Desktop, &c);
@@ -585,18 +643,52 @@ menu = "one"
 
     #[test]
     fn condition_grammar_evaluates_every_documented_word() {
-        let v = Visibility {
+        // `dir` and `desktop` cannot both hold of one menu, so each word is tried against
+        // the scope it means.
+        let on_canvas = Visibility::default();
+        let on_dir = Visibility {
             has_item: true,
-            is_dir: false,
-            is_file: true,
+            is_dir: true,
+            is_file: false,
             clip: true,
             selected: true,
         };
-        for word in ["always", "file", "dir", "desktop", "clip", "selected"] {
-            assert!(eval_condition(Some(word), v, false), "{word}");
-        }
-        assert!(!eval_condition(Some("never"), v, true));
-        assert!(eval_condition(None, v, true));
-        assert!(!eval_condition(Some("gibberish"), v, false), "unparsable falls back to the default");
+        let on_file = Visibility {
+            has_item: true,
+            is_dir: false,
+            is_file: true,
+            clip: false,
+            selected: false,
+        };
+        assert!(eval_condition(Some("always"), on_canvas, false));
+        assert!(
+            eval_condition(Some("desktop"), on_canvas, false),
+            "no item is the canvas"
+        );
+        assert!(eval_condition(Some("dir"), on_dir, false));
+        assert!(eval_condition(Some("file"), on_file, false));
+        assert!(eval_condition(Some("clip"), on_dir, false));
+        assert!(eval_condition(Some("selected"), on_dir, false));
+
+        assert!(
+            !eval_condition(Some("desktop"), on_file, true),
+            "an item is not the canvas"
+        );
+        assert!(!eval_condition(Some("file"), on_dir, true));
+        assert!(!eval_condition(Some("dir"), on_file, true));
+        assert!(!eval_condition(Some("clip"), on_file, true));
+        assert!(
+            !eval_condition(Some("never"), on_dir, true),
+            "never overrides the default"
+        );
+
+        assert!(
+            eval_condition(None, on_canvas, true),
+            "no condition keeps the default"
+        );
+        assert!(!eval_condition(None, on_canvas, false));
+        // An unknown word is a config error caught at load; evaluated, it is the default.
+        assert!(eval_condition(Some("gibberish"), on_canvas, true));
+        assert!(!eval_condition(Some("gibberish"), on_canvas, false));
     }
 }

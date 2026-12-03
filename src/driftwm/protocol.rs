@@ -123,7 +123,10 @@ pub enum Response {
     /// Every bookmark, name → [x, y] (Y-up), sorted by name.
     Bookmarks(BTreeMap<String, [f64; 2]>),
     /// One bookmark's canvas point (Y-up), echoed on get and set.
-    Bookmark { x: f64, y: f64 },
+    Bookmark {
+        x: f64,
+        y: f64,
+    },
     Ok,
 }
 

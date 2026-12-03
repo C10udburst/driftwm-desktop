@@ -47,7 +47,10 @@ pub enum Error {
 
     /// A GTK/GDK call that can fail, with the operation named.
     #[error("{context}: {detail}")]
-    Gui { context: &'static str, detail: String },
+    Gui {
+        context: &'static str,
+        detail: String,
+    },
 
     #[error("{0}")]
     Other(String),

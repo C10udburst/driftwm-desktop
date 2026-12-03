@@ -11,11 +11,9 @@ pub mod i18n;
 pub mod icon_window;
 pub mod menus;
 
-use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
@@ -125,7 +123,8 @@ impl Bridge {
     pub fn send(&self, item: UiInbound) -> Result<()> {
         match self.tx.try_send(item) {
             Ok(()) => {
-                self.queued.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.queued
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 self.kick();
                 Ok(())
             }
@@ -144,7 +143,8 @@ impl Bridge {
     pub fn try_send_lossy(&self, item: UiInbound) {
         match self.tx.try_send(item) {
             Ok(()) => {
-                self.queued.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.queued
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 self.kick();
             }
             Err(TrySendError::Full(dropped)) => {
@@ -190,7 +190,7 @@ impl Bridge {
     /// the main context through [`UiRunner::bridge`] and the handler installed by
     /// [`set_inbound_handler`].
     pub(crate) fn new_pair(capacity: usize) -> (Bridge, UiRunner) {
-        let (tx, rx) = mpsc::sync_channel(capacity.max(8));
+        let (tx, rx) = mpsc::sync_channel(capacity.max(1));
         let bridge = Bridge {
             tx: Arc::new(tx),
             rx: Arc::new(Mutex::new(rx)),
@@ -263,7 +263,11 @@ mod tests {
         let ids: Vec<&str> = AppId::all().iter().map(|a| a.id()).collect();
         assert_eq!(
             ids,
-            vec!["driftwm.desktop", "driftwm.desktop.dialog", "driftwm.desktop.menu"]
+            vec![
+                "driftwm.desktop",
+                "driftwm.desktop.dialog",
+                "driftwm.desktop.menu"
+            ]
         );
         // Distinct, because a sticky-on rule cannot be undone by a second rule.
         let mut sorted = ids.clone();
@@ -277,7 +281,10 @@ mod tests {
         gtk4::glib::set_prgname(Some("original"));
         {
             let _g = AppIdGuard::new(AppId::Dialog.id());
-            assert_eq!(gtk4::glib::prgname().as_deref(), Some("driftwm.desktop.dialog"));
+            assert_eq!(
+                gtk4::glib::prgname().as_deref(),
+                Some("driftwm.desktop.dialog")
+            );
         }
         assert_eq!(gtk4::glib::prgname().as_deref(), Some("original"));
     }
@@ -285,7 +292,7 @@ mod tests {
     #[test]
     fn with_names_the_process_only_for_the_call() {
         gtk4::glib::set_prgname(Some("original"));
-        let value = AppIdGuard::with(AppId::Menu.id(), || gtk4::glib::prgname());
+        let value = AppIdGuard::with(AppId::Menu.id(), gtk4::glib::prgname);
         assert_eq!(value.as_deref(), Some("driftwm.desktop.menu"));
         assert_eq!(gtk4::glib::prgname().as_deref(), Some("original"));
     }
@@ -311,7 +318,10 @@ mod tests {
             }))
         };
         assert!(bridge.send(snapshot(1.0)).is_ok());
-        assert!(bridge.send(snapshot(2.0)).is_err(), "a command-shaped send reports");
+        assert!(
+            bridge.send(snapshot(2.0)).is_err(),
+            "a command-shaped send reports"
+        );
         bridge.try_send_lossy(snapshot(3.0)); // silent
         assert_eq!(bridge.queued(), 1);
     }
