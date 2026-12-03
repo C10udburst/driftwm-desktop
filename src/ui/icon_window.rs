@@ -42,25 +42,49 @@ pub enum WidgetEvent {
 }
 
 const HOVER_CLASS: &str = "desktop-icon-hover";
+/// Marks the window as one of ours, so the transparency rule matches only icon surfaces
+/// and never a dialog or the menu window.
+pub const WINDOW_CLASS: &str = "desktop-icon-window";
 
 /// The hover highlight, from the theme's own colours: `alpha(currentColor, …)` follows
 /// light and dark palettes without us shipping a colour.
+/// An icon window is an RGBA surface with nothing painted behind the glyph and its label:
+/// a desktop icon that carries its own rectangle is a hole cut in the wallpaper. GTK draws
+/// a window's background from CSS, so the rule that removes it has to outrank the theme's
+/// own opaque `window { background: … }` — which is why the transparency half is installed
+/// at `USER` priority while the hover tint stays a `FALLBACK` the theme may overrule.
+const CSS_TRANSPARENT: &str = r#"
+window.desktop-icon-window,
+window.desktop-icon-window > * {
+  background: none;
+  background-color: transparent;
+}
+window.desktop-icon-window decoration { display: none; }
+"#;
+
 const CSS: &str = r#"
 .desktop-icon { padding: 2px 4px; border-radius: 8px; }
 .desktop-icon-hover { background: alpha(currentColor, 0.14); }
 "#;
 
-/// Install our fallback CSS once per process. `FALLBACK` priority means the user's theme
-/// still wins wherever it has an opinion.
+/// Install our CSS once per process: transparency at `USER` priority because it is
+/// structural, the hover highlight at `FALLBACK` so the user's theme still wins on colour.
 pub fn install_css() {
     static DONE: std::sync::Once = std::sync::Once::new();
     DONE.call_once(|| {
-        let provider = gtk4::CssProvider::new();
-        provider.load_from_string(CSS);
-        // The provider is registered for the whole display below.
+        let Some(display) = gtk4::gdk::Display::default() else { return };
+        let structure = gtk4::CssProvider::new();
+        structure.load_from_string(CSS_TRANSPARENT);
         gtk4::style_context_add_provider_for_display(
-            &gtk4::gdk::Display::default().expect("a display to style"),
-            &provider,
+            &display,
+            &structure,
+            gtk4::STYLE_PROVIDER_PRIORITY_USER,
+        );
+        let ornament = gtk4::CssProvider::new();
+        ornament.load_from_string(CSS);
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &ornament,
             gtk4::STYLE_PROVIDER_PRIORITY_FALLBACK,
         );
     });
@@ -91,6 +115,8 @@ impl IconWindow {
             .decorated(false)
             .resizable(false)
             .build();
+        window.add_css_class(WINDOW_CLASS);
+
         let box_ = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         box_.set_css_classes(&["desktop-icon"]);
         box_.set_halign(gtk4::Align::Center);

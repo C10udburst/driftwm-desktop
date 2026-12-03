@@ -40,6 +40,12 @@ use crate::ui::{self, dialogs, i18n::I18n, icon_window::IconWindow, menus, Bridg
 /// window id from the snapshot by this string.
 pub const MENU_ANCHOR_TITLE: &str = "driftwm-desktop-menu-anchor";
 
+/// Distance in canvas units, either axis: the compositor settles in integer steps and a
+/// frame can be one pixel off after a resize.
+fn off(a: Point, b: Point, tolerance: i32) -> bool {
+    (a.0 - b.0).abs() > tolerance || (a.1 - b.1).abs() > tolerance
+}
+
 /// How far a reported position may sit from the one we asked for before it counts as the
 /// user having moved the window, rather than the compositor still settling.
 const TOLERANCE: i32 = 4;
@@ -87,9 +93,11 @@ pub struct Core {
     /// never durable, so this map is rebuilt rather than saved (§8).
     win_ids: HashMap<String, u64>,
     anchor_id: Option<u64>,
-    /// The last point we asked the compositor for, per window id. A reported position
-    /// that differs from this is the user's drag, and gets remembered.
-    asked: HashMap<u64, Point>,
+    /// The last point we asked the compositor for each of our windows to sit at, per
+    /// window id. A report that differs from this *after* we asked is the user's drag;
+    /// a report from a window we never asked about is the compositor's own initial
+    /// placement and says nothing (§5.2).
+    placed: HashMap<u64, Point>,
     /// Size we last asked for, so a resize is not re-sent every snapshot.
     asked_size: HashMap<u64, Size>,
     /// Where the compositor last said each of our windows is, in canvas units.
@@ -193,7 +201,7 @@ impl Core {
             windows: Vec::new(),
             win_ids: HashMap::new(),
             anchor_id: None,
-            asked: HashMap::new(),
+            placed: HashMap::new(),
             asked_size: HashMap::new(),
             reported: HashMap::new(),
             client,
@@ -350,22 +358,24 @@ impl Core {
         self.update_status();
     }
 
-    /// Decide whether a reported position is ours (the compositor settling a request) or
-    /// the user's (a drag, which we remember).
+    /// Record what the user did to one of our windows.
+    ///
+    /// The compositor answers every snapshot with the position it settled on. Until we
+    /// have asked for a position ourselves that number is driftwm's own choice — it places
+    /// a new widget at the camera centre — so the first reports are ignored rather than
+    /// saved, which is what used to collapse the whole grid onto `(0, 0)`. Drift *after*
+    /// we placed a window is the user's drag: remember it, and stop asking, so the next
+    /// layout pass does not fight the grab (§5.2).
     fn reconcile(&mut self, w: &WindowInfo) {
-        let Some(point) = self.asked.get(&w.id).copied() else {
-            // Nothing pending: any drift from what we stored is the user's gesture.
-            let reported = (w.position[0], w.position[1]);
-            if self.positions.position(&w.title).map(|p| (p.0 - reported.0).abs() > TOLERANCE || (p.1 - reported.1).abs() > TOLERANCE).unwrap_or(true) {
-                self.positions
-                    .set_position(&w.title, reported, Some((w.size[0], w.size[1])));
-                self.save_positions();
-            }
+        let reported = (w.position[0], w.position[1]);
+        let Some(wanted) = self.placed.get(&w.id).copied() else {
             return;
         };
-        if (w.position[0] - point.0).abs() <= TOLERANCE && (w.position[1] - point.1).abs() <= TOLERANCE {
-            // Where we asked for it: stop nudging.
-            self.asked.remove(&w.id);
+        if off(reported, wanted, TOLERANCE) {
+            self.positions
+                .set_position(&w.title, reported, Some((w.size[0], w.size[1])));
+            self.placed.insert(w.id, reported);
+            self.save_positions();
         }
     }
 
@@ -382,6 +392,11 @@ impl Core {
                 continue;
             };
             let size = window.measure();
+            if size.0 == 0 || size.1 == 0 {
+                // Nothing to place yet: the compositor has not reported a size, and asking
+                // for a 1x1 widget would flash. `update_size` wakes us when it lands.
+                continue;
+            }
             let centre = match self.positions.position(&name) {
                 Some(p) => p,
                 None => {
@@ -394,9 +409,13 @@ impl Core {
         }
 
         for (name, id, centre, size) in jobs {
-            if self.asked.get(&id).map(|p| *p != centre).unwrap_or(false) {
-                // A drag may be in progress; asking again mid-gesture fights the grab.
-                continue;
+            let already_asked = self.placed.get(&id).copied();
+            // A gesture in flight owns the window: asking again mid-drag fights the grab,
+            // so a pending mismatch is left for the next snapshot to resolve.
+            if let Some(wanted) = already_asked {
+                if off(self.reported.get(&id).copied().unwrap_or(wanted), wanted, TOLERANCE) {
+                    continue;
+                }
             }
             if self.positions.position(&name).is_none() {
                 self.positions.set_position(&name, centre, Some(size));
@@ -405,21 +424,27 @@ impl Core {
                 let old = self.positions.size_of_window(&name).unwrap_or(size);
                 // A size change moves the centre if the top edge is to stay put (§6).
                 let anchored = Grid::reanchor(centre, old, size);
-                let _ = client.resize(id, size.0, size.1);
-                let _ = client.move_to(id, anchored.0, anchored.1);
+                if let Err(e) = client.resize(id, size.0, size.1) {
+                    tracing::debug!("resize {name}: {e}");
+                }
+                if let Err(e) = client.move_to(id, anchored.0, anchored.1) {
+                    tracing::debug!("place {name}: {e}");
+                }
                 self.asked_size.insert(id, size);
-                self.asked.insert(id, anchored);
+                self.placed.insert(id, anchored);
                 if anchored != centre {
                     self.positions.set_position(&name, anchored, Some(size));
                 }
             } else if self
                 .reported
                 .get(&id)
-                .map(|p| (p.0 - centre.0).abs() > TOLERANCE || (p.1 - centre.1).abs() > TOLERANCE)
+                .map(|p| off(*p, centre, TOLERANCE))
                 .unwrap_or(true)
             {
-                let _ = client.move_to(id, centre.0, centre.1);
-                self.asked.insert(id, centre);
+                if let Err(e) = client.move_to(id, centre.0, centre.1) {
+                    tracing::debug!("place {name}: {e}");
+                }
+                self.placed.insert(id, centre);
             }
         }
         self.save_positions();
@@ -473,7 +498,9 @@ impl Core {
             Command::MoveTo { name, at } => {
                 if self.items.contains_key(&name) {
                     self.positions.set_position(&name, (at[0], at[1]), None);
-                    self.asked.remove(&self.win_ids.get(&name).copied().unwrap_or(0));
+                    if let Some(id) = self.win_ids.get(&name).copied() {
+                        self.placed.remove(&id);
+                    }
                     self.save_positions();
                     self.place_all();
                 } else {
@@ -613,7 +640,7 @@ impl Core {
             );
             self.positions.set_position(name.as_str(), point, None);
         }
-        self.asked.clear();
+        self.placed.clear();
         self.save_positions();
         self.place_all();
     }

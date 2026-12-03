@@ -21,8 +21,11 @@
               && (baseNameOf path) != "result";
           };
 
-          # `nix build` prints the real hash; keep the fake one until then.
-          cargoHash = final.lib.fakeHash;
+          # No cargoHash: the vendor set is derived from Cargo.lock, so a
+          # dependency bump only touches Cargo.lock.
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+          };
 
           nativeBuildInputs = [
             final.pkg-config
