@@ -43,6 +43,74 @@ impl StatusHandle {
     }
 }
 
+/// What the desktop is willing to announce.
+///
+/// A signal is the only way a script learns that something happened *while it was waiting*
+/// for it; everything else in this interface is a question. The names are the plan's (§"the
+/// bus"), and each one is emitted at exactly the place the thing becomes true, so a listener
+/// never sees `ItemAdded` for a file that was not there when it was sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// The desktop has its windows, its name on the bus and its first snapshot.
+    Ready,
+    /// A file appeared on the desktop.
+    ItemAdded(String),
+    /// A file left it — deleted, trashed, or moved out.
+    ItemRemoved(String),
+    /// A file kept its place and changed its name.
+    ItemRenamed { from: String, to: String },
+    /// The state file was written.
+    PositionsSaved,
+    /// The config was reloaded, so menus and settings are the file's again.
+    ConfigReloaded,
+}
+
+/// The UI thread's way into the bus thread's emitter.
+///
+/// `zbus` emits asynchronously, and the UI thread must not await anything — a desktop that
+/// waits on D-Bus is a desktop that has stopped drawing. So the event is pushed into an
+/// unbounded, non-blocking channel and the bus thread, which owns the connection and its
+/// runtime, emits it. Losing a signal because a channel is full is not possible here;
+/// losing the bus entirely is, and costs only the announcement.
+#[derive(Clone)]
+pub struct Notifier(futures_channel::mpsc::UnboundedSender<Event>);
+
+impl Notifier {
+    fn send(&self, event: Event) {
+        if self.0.unbounded_send(event).is_err() {
+            // The bus thread is gone: the desktop still works, it just cannot speak.
+            tracing::debug!("the bus thread has stopped; the signal was not sent");
+        }
+    }
+
+    pub fn ready(&self) {
+        self.send(Event::Ready);
+    }
+
+    pub fn item_added(&self, name: &str) {
+        self.send(Event::ItemAdded(name.to_string()));
+    }
+
+    pub fn item_removed(&self, name: &str) {
+        self.send(Event::ItemRemoved(name.to_string()));
+    }
+
+    pub fn item_renamed(&self, from: &str, to: &str) {
+        self.send(Event::ItemRenamed {
+            from: from.to_string(),
+            to: to.to_string(),
+        });
+    }
+
+    pub fn positions_saved(&self) {
+        self.send(Event::PositionsSaved);
+    }
+
+    pub fn config_reloaded(&self) {
+        self.send(Event::ConfigReloaded);
+    }
+}
+
 /// The object behind the bus name.
 struct Desktop {
     bridge: Bridge,
@@ -70,6 +138,66 @@ impl Desktop {
     async fn ping(&self) -> String {
         "pong".into()
     }
+
+    // The signals (§ the bus). No bodies: the macro emits them from the emitter the bus
+    // thread holds. A script watches them with, for example,
+    // `gdbus monitor --session --dest org.driftwm.Desktop`.
+    //
+    // Emitting is done by the bus thread rather than by `Desktop` itself because the UI
+    // thread may never await: see [`Notifier`].
+
+    /// The desktop is up: windows mapped, name owned, first snapshot seen.
+    #[zbus(signal)]
+    async fn ready(signal_emitter: &zbus::object_server::SignalEmitter<'_>) -> zbus::Result<()>;
+
+    /// `name` appeared on the desktop.
+    #[zbus(signal)]
+    async fn item_added(
+        signal_emitter: &zbus::object_server::SignalEmitter<'_>,
+        name: String,
+    ) -> zbus::Result<()>;
+
+    /// `name` is gone from the desktop.
+    #[zbus(signal)]
+    async fn item_removed(
+        signal_emitter: &zbus::object_server::SignalEmitter<'_>,
+        name: String,
+    ) -> zbus::Result<()>;
+
+    /// `from` became `to`; its cell on the grid did not move.
+    #[zbus(signal)]
+    async fn item_renamed(
+        signal_emitter: &zbus::object_server::SignalEmitter<'_>,
+        from: String,
+        to: String,
+    ) -> zbus::Result<()>;
+
+    /// The state file was written.
+    #[zbus(signal)]
+    async fn positions_saved(
+        signal_emitter: &zbus::object_server::SignalEmitter<'_>,
+    ) -> zbus::Result<()>;
+
+    /// The config file was reloaded; menus and settings follow the file again.
+    #[zbus(signal)]
+    async fn config_reloaded(
+        signal_emitter: &zbus::object_server::SignalEmitter<'_>,
+    ) -> zbus::Result<()>;
+}
+
+/// Push one [`Event`] onto the bus as the matching signal.
+async fn emit(emitter: &zbus::object_server::SignalEmitter<'_>, event: Event) {
+    let sent = match event {
+        Event::Ready => Desktop::ready(emitter).await,
+        Event::ItemAdded(name) => Desktop::item_added(emitter, name).await,
+        Event::ItemRemoved(name) => Desktop::item_removed(emitter, name).await,
+        Event::ItemRenamed { from, to } => Desktop::item_renamed(emitter, from, to).await,
+        Event::PositionsSaved => Desktop::positions_saved(emitter).await,
+        Event::ConfigReloaded => Desktop::config_reloaded(emitter).await,
+    };
+    if let Err(e) = sent {
+        tracing::debug!("the signal did not reach the bus: {e}");
+    }
 }
 
 /// The running service. Dropping it asks the thread to stop; the bus name goes with the
@@ -86,34 +214,62 @@ impl Drop for Service {
 
 /// Take the bus name on a dedicated thread. Failing to reach the session bus is not
 /// fatal — the desktop still works, `driftwm-desktop` invocations just run locally.
-pub fn start(bridge: Bridge, stop: Arc<AtomicBool>) -> Result<(Service, StatusHandle)> {
+pub fn start(bridge: Bridge, stop: Arc<AtomicBool>) -> Result<(Service, StatusHandle, Notifier)> {
     let status = StatusHandle::default();
     let thread_status = status.clone();
     let thread_stop = Arc::clone(&stop);
+    // The channel is created here rather than inside `serve` so that a caller holds a
+    // sender even before the thread has reached the bus — an event raised in that window is
+    // queued and goes out as soon as it has.
+    let (tx, rx) = futures_channel::mpsc::unbounded::<Event>();
     std::thread::Builder::new()
         .name("dbus-service".into())
         .spawn(
-            move || match zbus::block_on(serve(bridge, thread_status, thread_stop)) {
+            move || match zbus::block_on(serve(bridge, thread_status, thread_stop, rx)) {
                 Ok(()) => tracing::debug!("the D-Bus service finished"),
                 Err(e) => tracing::warn!("{BUS_NAME} is not on the session bus: {e}"),
             },
         )
         .map_err(|e| Error::other(format!("spawn the D-Bus thread: {e}")))?;
-    Ok((Service { stop }, status))
+    Ok((Service { stop }, status, Notifier(tx)))
 }
 
-async fn serve(bridge: Bridge, status: StatusHandle, stop: Arc<AtomicBool>) -> zbus::Result<()> {
+async fn serve(
+    bridge: Bridge,
+    status: StatusHandle,
+    stop: Arc<AtomicBool>,
+    events: futures_channel::mpsc::UnboundedReceiver<Event>,
+) -> zbus::Result<()> {
     let conn = zbus::Connection::session().await?;
     let server = conn.object_server();
     server.at(OBJECT_PATH, Desktop { bridge, status }).await?;
     conn.request_name(BUS_NAME).await?;
     tracing::info!("owning {BUS_NAME}");
 
+    let emitter = zbus::object_server::SignalEmitter::new(&conn, OBJECT_PATH)?;
+
     // Parking on the message stream is what keeps the single-threaded runtime servicing
-    // calls: `block_on` polls this, and the object server's tasks run inside it.
-    let mut stream = zbus::MessageStream::from(&conn);
+    // calls: `block_on` polls this, and the object server's tasks run inside it. The UI
+    // thread's signals are the second stream, so one await site serves both directions and
+    // neither can starve the other — and nothing in here blocks, which is the property that
+    // keeps a slow or deaf bus from freezing the desktop.
+    // `Pin<Box<dyn Stream>>` is itself `Unpin` even when the stream inside is not, which is
+    // what makes the two selectable: the async block the signal emission builds cannot be
+    // pinned in place across a `select!` of its own.
+    use futures_util::stream::Stream;
+    let bus: std::pin::Pin<Box<dyn Stream<Item = u8>>> =
+        Box::pin(zbus::MessageStream::from(&conn).map(|_| 0u8));
+    let out: std::pin::Pin<Box<dyn Stream<Item = u8>>> =
+        Box::pin(events.then(move |event| {
+            let emitter = emitter.clone();
+            async move {
+                emit(&emitter, event).await;
+                1u8
+            }
+        }));
+    let mut both = futures_util::stream::select(bus, out);
     while !stop.load(Ordering::Relaxed) {
-        if stream.next().await.is_none() {
+        if both.next().await.is_none() {
             break;
         }
     }

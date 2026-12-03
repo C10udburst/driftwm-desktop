@@ -77,6 +77,8 @@ pub struct Core {
     i18n: I18n,
     bridge: Bridge,
     status: StatusHandle,
+    /// The bus thread's announcement queue: non-blocking, lossless, and never awaited.
+    events: crate::ipc::service::Notifier,
     stop: Arc<AtomicBool>,
 
     items: BTreeMap<String, DesktopItem>,
@@ -197,7 +199,8 @@ impl Core {
             None => (Arc::new(LatestSnapshot::default()), None),
         };
 
-        let (service, status) = crate::ipc::service::start(bridge.clone(), Arc::clone(&stop))?;
+        let (service, status, events) =
+            crate::ipc::service::start(bridge.clone(), Arc::clone(&stop))?;
         let _watcher = watcher::spawn(&paths.desktop_dir, Some(&paths.config), bridge.clone())?;
 
         let core = Rc::new(RefCell::new(Core {
@@ -206,6 +209,7 @@ impl Core {
             i18n,
             bridge,
             status,
+            events,
             stop,
             items,
             positions,
@@ -602,8 +606,9 @@ impl Core {
     }
 
     fn save_positions(&self) {
-        if let Err(e) = self.positions.save(&self.paths.state) {
-            tracing::error!("{e}");
+        match self.positions.save(&self.paths.state) {
+            Ok(()) => self.events.positions_saved(),
+            Err(e) => tracing::error!("{e}"),
         }
     }
 
@@ -810,6 +815,19 @@ impl Core {
             self.show_hidden(),
             self.i18n.lang(),
         ));
+        // What the bus hears is the diff. A rescan runs on every inotify batch, so a
+        // blanket "everything changed" would tell a listener nothing it could not guess and
+        // cost a signal per file on the desktop each time.
+        for gone in self.items.keys() {
+            if !items.contains_key(gone) {
+                self.events.item_removed(gone);
+            }
+        }
+        for fresh in items.keys() {
+            if !self.items.contains_key(fresh) {
+                self.events.item_added(fresh);
+            }
+        }
         self.items = items;
         self.sync_windows();
         self.place_all();
@@ -1370,6 +1388,7 @@ impl Core {
                 Ok((cfg, _)) => {
                     let keep_hidden = self.hidden;
                     self.cfg = cfg;
+                    self.events.config_reloaded();
                     self.i18n
                         .set_lang(&crate::ui::i18n::detect(&self.cfg.desktop.lang));
                     self.grid = Grid::new(
@@ -1626,18 +1645,21 @@ impl Core {
         let from = item.path.clone();
         match actions::rename(&from, typed) {
             Ok(to) => {
+                let renamed = to
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 // The position belongs to the file, not to its name.
                 if let Some(centre) = self.positions.position(name) {
-                    let renamed = to
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
                     if !renamed.is_empty() {
                         self.positions.set_position(&renamed, centre);
                     }
                     self.positions.forget(name);
                 }
                 self.latches.forget(&from);
+                if !renamed.is_empty() && renamed != name {
+                    self.events.item_renamed(name, &renamed);
+                }
                 self.save_positions();
                 self.rescan();
             }
@@ -1813,6 +1835,9 @@ pub fn run(_args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Resu
                                 core.warned_icons.set(false);
                                 core.sync_windows();
                                 core.place_all();
+                                // The watcher reloaded it, which is the usual way this
+                                // happens, so the bus hears about it too.
+                                core.events.config_reloaded();
                                 tracing::info!("config reloaded");
                             }
                             // The running config wins: a typo must not cost the desktop
@@ -1837,6 +1862,10 @@ pub fn run(_args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Resu
         core.borrow().paths.desktop_dir.display(),
         core.borrow().items.len()
     );
+    // The bus is told the same thing the log is. Waiting for the first snapshot instead
+    // would be more precise and much less useful: with no compositor there is no snapshot,
+    // and a listener would wait forever for news of a desktop that is, in fact, running.
+    core.borrow().events.ready();
     main_loop.run();
     let core = core.borrow_mut();
     core.save_positions();

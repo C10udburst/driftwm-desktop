@@ -304,6 +304,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "dirs",
+ "futures-channel",
  "futures-util",
  "gtk4",
  "libc",

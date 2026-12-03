@@ -256,14 +256,42 @@ exec = "driftwm-desktop launch firefox.desktop"
 `exec` runs on the compositor, which means the command runs with `WAYLAND_DISPLAY` and
 `DRIFTWM_SOCKET` already pointing at the right session.
 
+## The signals
+
+Everything the desktop does unasked is announced, so a script can wait for a fact instead of
+polling for it:
+
+| Signal | Body | When |
+| --- | --- | --- |
+| `Ready` | — | the desktop has its windows, its bus name, and its UI loop |
+| `ItemAdded` | `s name` | a file appeared on the desktop |
+| `ItemRemoved` | `s name` | a file left it — trashed, deleted, or moved out |
+| `ItemRenamed` | `s from, s to` | a file kept its cell and changed its name |
+| `PositionsSaved` | — | the state file was written |
+| `ConfigReloaded` | — | the config file was reloaded, by the watcher or by a menu row |
+
+```console
+$ gdbus monitor --session --dest org.driftwm.Desktop
+The name org.driftwm.Desktop was not provided by any .service files   # until the desktop starts
+/org/driftwm/Desktop: :ItemAdded('notes.txt')
+/org/driftwm/Desktop: :PositionsSaved()
+```
+
+They are emitted from the bus thread, off a queue the UI thread pushes into without waiting:
+`zbus` emits asynchronously and the UI thread must never await anything, because a desktop
+that waits on D-Bus is a desktop that has stopped drawing. Losing the session bus therefore
+costs the announcements and nothing else.
+
 ## Not there yet
 
-* **Signals.** The plan calls for `Ready`, `ItemAdded`, `ItemRemoved`, `ItemRenamed`,
-  `PositionsSaved` and `ConfigReloaded`. Nothing emits them: a script that cares polls
-  `Status`, or watches the state file, which is written atomically (temp file plus `rename`)
-  and so is safe to `inotifywait`.
 * **`Status` is a snapshot, not a subscription.** For live compositor state the desktop
   subscribes to driftwm itself (NDJSON on `$XDG_RUNTIME_DIR/driftwm/ipc-$WAYLAND_DISPLAY.sock`);
   that stream is consumed, not mirrored. A second fan-out for clients is not implemented.
-* **No NDJSON socket of our own** (plan M8). The CLI-over-D-Bus path covers every command.
+* **No NDJSON socket of our own** (plan M8, optional there precisely because it is not
+  needed). The plan's reason for it was a second way to send a `Command`; `driftwm-desktop`
+  already is that way — the CLI parses argv into the same enum and forwards it over the bus,
+  so a socket would add a port, a parser and an authentication question in exchange for
+  nothing a caller can ask for today. If a non-Unix caller ever needs it, the command enum is
+  the contract and the socket is a transport that can be bolted on without touching a
+  handler.
 
