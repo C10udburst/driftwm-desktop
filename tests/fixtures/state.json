@@ -1,0 +1,55 @@
+{
+  "camera": [3332.4370215558233, 3410.9968747378994],
+  "zoom": 1.0,
+  "layout": "Polish (pl)",
+  "layout_short": "pl",
+  "windows": [
+    {
+      "id": 102,
+      "app_id": "org.kde.konsole",
+      "title": "driftwm-desktop : nu — Konsola",
+      "position": [3555, 3547],
+      "size": [1561, 832],
+      "is_focused": true,
+      "is_widget": false,
+      "mode": "Normal",
+      "pid": 399852
+    },
+    {
+      "id": 133,
+      "app_id": "driftwm.desktop",
+      "title": "rysunek.svg",
+      "position": [2457, 3825],
+      "size": [105, 74],
+      "is_focused": false,
+      "is_widget": true,
+      "mode": "Normal",
+      "pid": 412007
+    },
+    {
+      "id": 134,
+      "app_id": "driftwm.desktop.menu",
+      "title": "driftwm-desktop-menu-1",
+      "position": [2457, 3700],
+      "size": [240, 320],
+      "is_focused": true,
+      "is_widget": false,
+      "mode": "Normal",
+      "pid": 412007
+    }
+  ],
+  "fullscreen": [],
+  "pinned": [],
+  "layers": ["waybar"],
+  "canvas_layers": [],
+  "outputs": [
+    {
+      "name": "eDP-1",
+      "camera": [3332.4370215558233, 3410.9968747378994],
+      "zoom": 1.0,
+      "size": [3840, 2160],
+      "active": true
+    }
+  ],
+  "active_bookmark": "desk"
+}

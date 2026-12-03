@@ -1139,15 +1139,30 @@ impl Core {
         let item = target.as_ref().and_then(|n| self.items.get(n)).cloned();
         let path = || item.clone().map(|i| i.path.clone()).unwrap_or_default();
         match builtin {
-            Builtin::NewFolder => match actions::new_folder(&self.paths.desktop_dir) {
-                Ok(p) => self.after_create(&p),
-                Err(e) => self.error(&e.to_string()),
-            },
-            Builtin::NewFile => match actions::new_file(&self.paths.desktop_dir) {
-                Ok(p) => self.after_create(&p),
-                Err(e) => self.error(&e.to_string()),
-            },
-            Builtin::NewLauncher => self.error("New Launcher needs a command line: `driftwm-desktop launch <name>` writes one from a .desktop file"),
+            Builtin::NewFolder => self.ask_name(true),
+            Builtin::NewFile => self.ask_name(false),
+            Builtin::NewLauncher => {
+                let weak = core_weak();
+                dialogs::new_launcher(&self.i18n, move |fields| {
+                    let Some(fields) = fields.and_then(|f| f.resolve()) else {
+                        tracing::debug!(
+                            "the launcher form was cancelled, or left without a command"
+                        );
+                        return;
+                    };
+                    with_core(&weak, move |core| {
+                        match actions::write_launcher(
+                            &core.paths.desktop_dir,
+                            &fields.name,
+                            &fields.exec,
+                            &fields.icon,
+                        ) {
+                            Ok(p) => core.after_create(&p),
+                            Err(e) => core.error(&e.to_string()),
+                        }
+                    });
+                });
+            }
             Builtin::Paste => self.paste(),
             Builtin::Refresh => self.rescan(),
             Builtin::RearrangeIcons | Builtin::SortByName => self.rearrange(),
@@ -1169,8 +1184,13 @@ impl Core {
                 Ok((cfg, _)) => {
                     let keep_hidden = self.hidden;
                     self.cfg = cfg;
-                    self.i18n.set_lang(&crate::ui::i18n::detect(&self.cfg.desktop.lang));
-                    self.grid = Grid::new(self.cfg.grid.columns, self.cfg.grid.spacing, self.cfg.grid.origin);
+                    self.i18n
+                        .set_lang(&crate::ui::i18n::detect(&self.cfg.desktop.lang));
+                    self.grid = Grid::new(
+                        self.cfg.grid.columns,
+                        self.cfg.grid.spacing,
+                        self.cfg.grid.origin,
+                    );
                     self.hidden = keep_hidden;
                     self.sync_windows();
                     self.place_all();
@@ -1178,7 +1198,10 @@ impl Core {
                 }
                 Err(e) => self.error(&e.to_string()),
             },
-            Builtin::IconSizeSm | Builtin::IconSizeMd | Builtin::IconSizeLg | Builtin::IconSizeXl => {
+            Builtin::IconSizeSm
+            | Builtin::IconSizeMd
+            | Builtin::IconSizeLg
+            | Builtin::IconSizeXl => {
                 let size = match builtin {
                     Builtin::IconSizeSm => IconSize::Sm,
                     Builtin::IconSizeMd => IconSize::Md,
@@ -1244,7 +1267,11 @@ impl Core {
                 }
             }
             Builtin::OpenTerminalHere => {
-                let dir = if path().is_dir() { path() } else { path().parent().map(Path::to_path_buf).unwrap_or_default() };
+                let dir = if path().is_dir() {
+                    path()
+                } else {
+                    path().parent().map(Path::to_path_buf).unwrap_or_default()
+                };
                 if let Err(e) = actions::open_terminal(&dir, &self.cfg.desktop.terminal) {
                     self.error(&e.to_string());
                 }
@@ -1290,7 +1317,11 @@ impl Core {
             Builtin::ReloadWindow => {
                 if let Some(name) = target {
                     if self.items.contains_key(&name) {
-                        self.items = store::index(&store::scan(&self.paths.desktop_dir, self.cfg.desktop.show_hidden, self.i18n.lang()));
+                        self.items = store::index(&store::scan(
+                            &self.paths.desktop_dir,
+                            self.cfg.desktop.show_hidden,
+                            self.i18n.lang(),
+                        ));
                         if let Some(item) = self.items.get(&name) {
                             let item = item.clone();
                             if let Some(window) = self.window_for(&name) {
@@ -1316,11 +1347,56 @@ impl Core {
             }
             Builtin::About => dialogs::info(
                 &self.i18n.tr("about", &[]),
-                &format!("driftwm-desktop {}\n{}", env!("CARGO_PKG_VERSION"), self.i18n.tr("about_body", &[])),
+                &format!(
+                    "driftwm-desktop {}\n{}",
+                    env!("CARGO_PKG_VERSION"),
+                    self.i18n.tr("about_body", &[])
+                ),
                 &self.i18n,
             ),
             Builtin::Quit => self.quit(),
         }
+    }
+
+    /// Ask what to call the new folder or file, then make it.
+    ///
+    /// A cancel is silence: the desktop has enough empty-looking things in it already. The
+    /// suggestion is only a starting point — `unique_name` still numbers a collision instead
+    /// of overwriting the file that was already there.
+    fn ask_name(&mut self, folder: bool) {
+        let weak = core_weak();
+        let title = self
+            .i18n
+            .tr(if folder { "new_folder" } else { "new_file" }, &[])
+            .to_string();
+        let prompt = self
+            .i18n
+            .tr(
+                if folder {
+                    "new_folder_prompt"
+                } else {
+                    "new_file_prompt"
+                },
+                &[],
+            )
+            .to_string();
+        let suggestion = if folder { "New Folder" } else { "Untitled" };
+        dialogs::ask_text(&title, &prompt, suggestion, &self.i18n, move |typed| {
+            let Some(typed) = typed.filter(|t| !t.trim().is_empty()) else {
+                return;
+            };
+            with_core(&weak, move |core| {
+                let made = if folder {
+                    actions::new_folder(&core.paths.desktop_dir, Some(&typed))
+                } else {
+                    actions::new_file(&core.paths.desktop_dir, Some(&typed))
+                };
+                match made {
+                    Ok(p) => core.after_create(&p),
+                    Err(e) => core.error(&e.to_string()),
+                }
+            });
+        });
     }
 
     /// Move one item to trash, remembering the cell it sat in so a restore can put it back.

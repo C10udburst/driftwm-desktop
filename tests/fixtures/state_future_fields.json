@@ -1,0 +1,23 @@
+{
+  "camera": [1.0, 2.0],
+  "zoom": 1.0,
+  "layout": "English (US)",
+  "layout_short": "us",
+  "windows": [
+    {
+      "id": 3,
+      "app_id": "driftwm.desktop",
+      "title": "a.txt",
+      "position": [0, 0],
+      "size": [1, 1],
+      "is_focused": false,
+      "is_widget": true,
+      "mode": "Normal",
+      "pid": 1,
+      "warp_drive": { "engaged": true },
+      "another_new_field": 12
+    }
+  ],
+  "outputs": [],
+  "everything_new": ["a compositor we have not met yet"]
+}

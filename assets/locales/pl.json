@@ -1,7 +1,6 @@
 {
   "app_about": "driftwm-desktop — przestrzenne ikony pulpitu dla DriftWM",
   "app_after_help": "Ikony są widgetami driftwm: kompozytor je przesuwa, ta aplikacja je tylko\nobserwuje i zapamiętuje. Zalecana reguła okna:\n\n  [[window_rules]]\n  app_id = \"driftwm.desktop\"\n  widget = \"movable\"\n  decoration = \"none\"\n\nPolecenia wymagające działającej instancji są przekazywane przez D-Bus\n(org.driftwm.Desktop); gdy coś wygląda na zablokowane, uruchom `driftwm-desktop doctor`.",
-
   "new_folder": "Nowy folder",
   "new_file": "Nowy plik tekstowy",
   "new_launcher": "Nowy launcher",
@@ -41,14 +40,12 @@
   "focus": "Uaktywnij",
   "about": "O programie",
   "quit": "Zakończ",
-
   "submenu_apps": "Uruchom",
   "submenu_open_with": "Otwórz za pomocą",
   "submenu_icon_size": "Rozmiar ikon",
   "submenu_bookmarks": "Zakładki",
   "submenu_desktop_subdirs": "Foldery pulpitu",
   "submenu_open_in": "Otwórz w",
-
   "ok": "OK",
   "cancel": "Anuluj",
   "error": "Błąd",
@@ -77,9 +74,26 @@
   "no_files_found": "Brak plików w folderze pulpitu: {path}",
   "positions_reset": "Pozycje elementów pulpitu zostały zresetowane.",
   "about_body": "driftwm-desktop {version}\nPulpit: {desktop}\nIkony: {icons}\n\nIkony to ruchome widgety driftwm; pozycje zapisywane są w\n{state}",
-
   "cli_no_instance": "Nie działa żadna instancja driftwm-desktop — uruchom `driftwm-desktop run`.",
   "config_written": "Zapisano {path}",
   "config_ok": "{path}: OK",
-  "config_problems": "{count} problem(y) w {path}"
+  "config_problems": "{count} problem(y) w {path}",
+  "create": "Utwórz",
+  "delete": "Usuń",
+  "delete_prompt": "Trwale usunąć {name}? Tego nie można cofnąć.",
+  "hidden": "Ukryte",
+  "launcher_command": "Polecenie",
+  "launcher_icon": "Ikona",
+  "launcher_name": "Nazwa",
+  "new_file_prompt": "Jak ma nazywać się nowy plik?",
+  "new_folder_prompt": "Jak ma nazywać się nowy folder?",
+  "no": "Nie",
+  "no_applications": "Żadna aplikacja nie może tego otworzyć.",
+  "off": "Wyłączone",
+  "on": "Włączone",
+  "paste_image_prompt": "Zapisz wklejony obraz jako:",
+  "paste_text_prompt": "Zapisz wklejony tekst jako:",
+  "rename_prompt": "Nowa nazwa:",
+  "shown": "Widoczne",
+  "yes": "Tak"
 }

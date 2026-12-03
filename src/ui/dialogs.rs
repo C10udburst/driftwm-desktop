@@ -16,8 +16,15 @@ use crate::ui::{AppId, AppIdGuard, I18n};
 /// no-ops — so a dialog can never paste the same file twice.
 type Reply<T> = Rc<RefCell<Option<Box<dyn FnOnce(T)>>>>;
 
-fn reply<T>(f: impl FnOnce(T) + 'static) -> Reply<T> {
-    Rc::new(RefCell::new(Some(Box::new(f))))
+/// `which` names the dialog in the log. A button that is clicked and does nothing is
+/// indistinguishable from a click that never reached the window, and the journal is the
+/// only place that difference is visible on a machine where the pointer is the problem.
+fn reply<T>(which: &str, f: impl FnOnce(T) + 'static) -> Reply<T> {
+    let which = which.to_string();
+    Rc::new(RefCell::new(Some(Box::new(move |v: T| {
+        tracing::debug!(dialog = which, "answered");
+        f(v);
+    }))))
 }
 
 fn answer<T>(slot: &Reply<T>, value: T) {
@@ -35,7 +42,7 @@ pub fn ask_text(
     i18n: &I18n,
     on_answer: impl FnOnce(Option<String>) + 'static,
 ) {
-    let slot = reply(on_answer);
+    let slot = reply("text prompt", on_answer);
     let window = dialog_window(title);
     let box_ = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     box_.set_margin_start(14);
@@ -111,9 +118,151 @@ pub fn ask_text(
     present(&window);
 }
 
+/// The three fields a hand-made launcher needs (§9.2 `new_launcher`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LauncherFields {
+    pub name: String,
+    pub exec: String,
+    pub icon: String,
+}
+
+impl LauncherFields {
+    /// Trimmed, with the name falling back to the program the command names.
+    ///
+    /// `None` only when there is no command: a launcher that runs nothing is not a launcher,
+    /// and an empty command is the one mistake the form cannot fix by guessing.
+    pub fn resolve(&self) -> Option<LauncherFields> {
+        let exec = self.exec.trim().to_string();
+        if exec.is_empty() {
+            return None;
+        }
+        let name = {
+            let n = self.name.trim();
+            if n.is_empty() {
+                exec.split_whitespace()
+                    .next()
+                    .unwrap_or("Launcher")
+                    .to_string()
+            } else {
+                n.to_string()
+            }
+        };
+        Some(LauncherFields {
+            name,
+            exec,
+            icon: self.icon.trim().to_string(),
+        })
+    }
+}
+
+/// The New Launcher form: name, command, icon.
+///
+/// Focus starts in the command field, because that is the field a launcher is made of and
+/// the one nobody can leave blank. Enter in any field accepts, Escape cancels, and closing
+/// the window is a cancel rather than a half-filled launcher — a file named "" on the
+/// desktop is worse than no file.
+pub fn new_launcher(i18n: &I18n, on_answer: impl FnOnce(Option<LauncherFields>) + 'static) {
+    let slot = reply("new launcher", on_answer);
+    let window = dialog_window(&i18n.tr("new_launcher", &[]));
+    let box_ = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    box_.set_margin_start(14);
+    box_.set_margin_end(14);
+    box_.set_margin_top(14);
+    box_.set_margin_bottom(14);
+
+    let grid = gtk4::Grid::builder()
+        .column_spacing(8)
+        .row_spacing(6)
+        .build();
+    let field = |row: u32, label: &str, placeholder: &str| {
+        let entry = gtk4::Entry::builder()
+            .placeholder_text(placeholder)
+            .hexpand(true)
+            .build();
+        grid.attach(
+            &gtk4::Label::builder().label(label).xalign(0.0).build(),
+            0,
+            row as i32,
+            1,
+            1,
+        );
+        grid.attach(&entry, 1, row as i32, 1, 1);
+        entry
+    };
+    let name = field(0, &i18n.tr("launcher_name", &[]), "");
+    let exec = field(1, &i18n.tr("launcher_command", &[]), "foot --title notes");
+    let icon = field(2, &i18n.tr("launcher_icon", &[]), "utilities-terminal");
+    box_.append(&grid);
+
+    let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    buttons.set_halign(gtk4::Align::End);
+    let cancel = gtk4::Button::builder()
+        .label(i18n.tr("cancel", &[]))
+        .build();
+    let create = gtk4::Button::builder()
+        .label(i18n.tr("create", &[]))
+        .css_classes(["suggested-action"])
+        .build();
+    buttons.append(&cancel);
+    buttons.append(&create);
+    box_.append(&buttons);
+    window.set_child(Some(&box_));
+    window.set_default_widget(Some(&create));
+
+    let grab = exec.clone();
+    grab.grab_focus();
+
+    let collect = {
+        let name = name.clone();
+        let exec = exec.clone();
+        let icon = icon.clone();
+        move || LauncherFields {
+            name: name.text().to_string(),
+            exec: exec.text().to_string(),
+            icon: icon.text().to_string(),
+        }
+    };
+
+    {
+        let slot = slot.clone();
+        let win = window.clone();
+        let collect = collect.clone();
+        create.connect_clicked(move |_| {
+            answer(&slot, Some(collect()));
+            win.close();
+        });
+    }
+    {
+        let slot = slot.clone();
+        let win = window.clone();
+        let collect = collect.clone();
+        for entry in [&name, &exec, &icon] {
+            let slot = slot.clone();
+            let win = win.clone();
+            let collect = collect.clone();
+            entry.connect_activate(move |_| {
+                answer(&slot, Some(collect()));
+                win.close();
+            });
+        }
+    }
+    {
+        let win = window.clone();
+        cancel.connect_clicked(move |_| win.close());
+    }
+    {
+        let slot = slot.clone();
+        window.connect_close_request(move |_| {
+            answer(&slot, None);
+            gtk4::glib::Propagation::Proceed
+        });
+    }
+    present(&window);
+}
+
 /// A yes/no question — the permanent-delete confirmation (§9.7).
 pub fn confirm(title: &str, message: &str, i18n: &I18n, on_answer: impl FnOnce(bool) + 'static) {
-    let slot = reply(on_answer);
+    let slot = reply("confirm", on_answer);
     let window = dialog_window(title);
     let box_ = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     box_.set_margin_start(14);
@@ -212,7 +361,7 @@ pub fn choose_app(
     i18n: &I18n,
     on_answer: impl FnOnce(Option<String>) + 'static,
 ) {
-    let slot = reply(on_answer);
+    let slot = reply("open with", on_answer);
     let window = dialog_window(title);
     let box_ = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     box_.set_margin_start(10);
@@ -290,12 +439,32 @@ pub fn choose_app(
 
 /// A dialog window, mapped under the dialog app id so driftwm decorates it, lets it take
 /// focus and lists it in Alt-Tab (D4).
+/// A dialog window that can always be dismissed.
+///
+/// Escape is bound explicitly: `gtk::Window` has no Escape binding of its own (only
+/// `GtkDialog` does), and a compositor that hands out no server-side close button would
+/// otherwise leave the window permanently on screen.
 fn dialog_window(title: &str) -> gtk4::Window {
-    gtk4::Window::builder()
+    let window = gtk4::Window::builder()
         .title(title)
         .decorated(true)
         .resizable(false)
-        .build()
+        .build();
+    let keys = gtk4::EventControllerKey::new();
+    {
+        let title = title.to_string();
+        let win = window.clone();
+        keys.connect_key_pressed(move |_ctrl, key, _code, _state| {
+            if key == gtk4::gdk::Key::Escape {
+                tracing::debug!(dialog = title, "Escape");
+                win.close();
+                return gtk4::glib::Propagation::Stop;
+            }
+            gtk4::glib::Propagation::Proceed
+        });
+    }
+    window.add_controller(keys);
+    window
 }
 
 fn present(window: &gtk4::Window) {
@@ -311,11 +480,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_launcher_without_a_command_is_no_launcher() {
+        let blank = LauncherFields {
+            name: "Terminal".into(),
+            exec: "   ".into(),
+            icon: String::new(),
+        };
+        assert_eq!(blank.resolve(), None);
+
+        // The name is the forgiving part: the program they typed to run is the name.
+        let unnamed = LauncherFields {
+            name: "  ".into(),
+            exec: "  foot --title notes ".into(),
+            icon: "  utilities-terminal  ".into(),
+        };
+        assert_eq!(
+            unnamed.resolve(),
+            Some(LauncherFields {
+                name: "foot".into(),
+                exec: "foot --title notes".into(),
+                icon: "utilities-terminal".into(),
+            })
+        );
+    }
+
+    #[test]
     fn a_reply_delivers_exactly_once() {
         let hits = Rc::new(std::cell::Cell::new(0));
         let slot = {
             let hits = Rc::clone(&hits);
-            reply(move |_: bool| hits.set(hits.get() + 1))
+            reply("test", move |_: bool| hits.set(hits.get() + 1))
         };
         answer(&slot, true);
         answer(&slot, false);

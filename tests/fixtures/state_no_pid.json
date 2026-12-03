@@ -1,0 +1,17 @@
+{
+  "camera": [0.0, 0.0],
+  "zoom": 0.4,
+  "windows": [
+    {
+      "id": 7,
+      "app_id": "driftwm.desktop",
+      "title": "notes.txt",
+      "position": [10, -20],
+      "size": [96, 78],
+      "is_focused": false,
+      "is_widget": true,
+      "suspended": true
+    }
+  ],
+  "outputs": []
+}

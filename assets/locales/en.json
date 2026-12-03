@@ -1,7 +1,6 @@
 {
   "app_about": "driftwm-desktop — spatial desktop icons for DriftWM",
   "app_after_help": "Icons are driftwm widgets: the compositor moves them, this app only watches\nand remembers. Recommended window rule:\n\n  [[window_rules]]\n  app_id = \"driftwm.desktop\"\n  widget = \"movable\"\n  decoration = \"none\"\n\nCommands that need a running instance forward over D-Bus (org.driftwm.Desktop);\nrun `driftwm-desktop doctor` when something looks stuck.",
-
   "new_folder": "New Folder",
   "new_file": "New Text File",
   "new_launcher": "New Launcher",
@@ -41,14 +40,12 @@
   "focus": "Focus",
   "about": "About",
   "quit": "Quit",
-
   "submenu_apps": "Launch",
   "submenu_open_with": "Open With",
   "submenu_icon_size": "Icon Size",
   "submenu_bookmarks": "Bookmarks",
   "submenu_desktop_subdirs": "Desktop Folders",
   "submenu_open_in": "Open In",
-
   "ok": "OK",
   "cancel": "Cancel",
   "error": "Error",
@@ -77,9 +74,26 @@
   "no_files_found": "No files found in desktop folder: {path}",
   "positions_reset": "Desktop item positions have been reset.",
   "about_body": "driftwm-desktop {version}\nDesktop: {desktop}\nIcons: {icons}\n\nIcons are movable driftwm widgets; positions are saved to\n{state}",
-
   "cli_no_instance": "No driftwm-desktop instance is running — start it with `driftwm-desktop run`.",
   "config_written": "Wrote {path}",
   "config_ok": "{path}: OK",
-  "config_problems": "{count} problem(s) in {path}"
+  "config_problems": "{count} problem(s) in {path}",
+  "create": "Create",
+  "delete": "Delete",
+  "delete_prompt": "Permanently delete {name}? This cannot be undone.",
+  "hidden": "Hidden",
+  "launcher_command": "Command",
+  "launcher_icon": "Icon",
+  "launcher_name": "Name",
+  "new_file_prompt": "What should the new file be called?",
+  "new_folder_prompt": "What should the new folder be called?",
+  "no": "No",
+  "no_applications": "No application can open this.",
+  "off": "Off",
+  "on": "On",
+  "paste_image_prompt": "Save the pasted image as:",
+  "paste_text_prompt": "Save the pasted text as:",
+  "rename_prompt": "New name:",
+  "shown": "Shown",
+  "yes": "Yes"
 }

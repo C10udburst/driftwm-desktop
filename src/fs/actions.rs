@@ -272,17 +272,82 @@ pub fn unique_name(dir: &Path, stem: &str, extension: &str) -> PathBuf {
 }
 
 /// Create a folder on the desktop.
-pub fn new_folder(desktop: &Path) -> Result<PathBuf> {
-    let target = unique_name(desktop, "New Folder", "");
+pub fn new_folder(desktop: &Path, named: Option<&str>) -> Result<PathBuf> {
+    let stem = named
+        .map(sanitize_name)
+        .unwrap_or_else(|| "New Folder".to_string());
+    let target = unique_name(desktop, &stem, "");
     std::fs::create_dir(&target).map_err(|e| Error::io("create folder", e))?;
     Ok(target)
 }
 
-/// Create an empty text file on the desktop.
-pub fn new_file(desktop: &Path) -> Result<PathBuf> {
-    let target = unique_name(desktop, "New File", "txt");
+/// Create an empty text file on the desktop, named by the person if they typed one. A name
+/// with no dot gets `.txt`; a name with one is kept exactly, because typing `notes.md` and
+/// getting `notes.md.txt` is the classic way to make a file nobody can open.
+pub fn new_file(desktop: &Path, named: Option<&str>) -> Result<PathBuf> {
+    let typed = named
+        .map(sanitize_name)
+        .unwrap_or_else(|| "Untitled".to_string());
+    let (stem, ext) = match typed.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < typed.len() => {
+            (typed[..dot].to_string(), typed[dot + 1..].to_string())
+        }
+        _ => (typed, "txt".to_string()),
+    };
+    let target = unique_name(desktop, &stem, &ext);
     std::fs::write(&target, b"").map_err(|e| Error::io("create file", e))?;
     Ok(target)
+}
+
+/// A launcher written by hand: the three fields a launcher actually needs.
+///
+/// `Exec=` is stored as typed. Rewriting it into desktop-entry field codes would be us
+/// deciding that the command line someone typed means something else, and a hand-made
+/// launcher with `%U` in it opens an application that expects a URL and gets nothing.
+pub fn write_launcher(desktop: &Path, name: &str, exec: &str, icon: &str) -> Result<PathBuf> {
+    let exec = exec.trim();
+    if exec.is_empty() {
+        return Err(Error::other("a launcher needs a command to run"));
+    }
+    // An empty name is not a mistake worth a dialog round trip: the program they named is
+    // the name, and it can be renamed like any other item afterwards.
+    let name = {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            exec.split_whitespace()
+                .next()
+                .unwrap_or("Launcher")
+                .to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let target = unique_name(desktop, &sanitize_name(&name), "desktop");
+    let mut body =
+        format!("[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\nTerminal=false\n");
+    let icon = icon.trim();
+    if !icon.is_empty() {
+        body.push_str(&format!("Icon={icon}\n"));
+    }
+    std::fs::write(&target, body).map_err(|e| Error::io("write launcher", e))?;
+    Ok(target)
+}
+
+/// A name the filesystem will accept. Slashes and control characters cannot appear in one;
+/// a name that is only dots is not a name; a leading dot *is* kept — someone who types
+/// `.profile` means a hidden file, and the desktop shows dotfiles on request.
+fn sanitize_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| *c != '/' && !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
+        "Untitled".to_string()
+    } else {
+        cleaned
+    }
 }
 
 /// A `.desktop` link file for a URL, which is what a paste of a single `http(s)` URI
@@ -494,8 +559,8 @@ mod tests {
     #[test]
     fn new_folder_and_file_land_on_the_desktop() {
         let dir = sandbox("create");
-        let f = new_folder(&dir).unwrap();
-        let t = new_file(&dir).unwrap();
+        let f = new_folder(&dir, None).unwrap();
+        let t = new_file(&dir, None).unwrap();
         assert_eq!(f.parent().unwrap(), dir);
         assert_eq!(t.parent().unwrap(), dir);
         assert!(f.is_dir());

@@ -285,6 +285,104 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Every label the code asks for must exist in the built-in English, or the desktop
+    /// prints the key itself — a dialog reading `rename_prompt` where a sentence belongs.
+    /// That is not a translation gap, it is a missing entry in `en.json`, and it is
+    /// catchable without running the UI.
+    #[test]
+    fn every_label_the_code_asks_for_exists_in_english() {
+        let english = crate::config::default::LOCALES
+            .iter()
+            .find(|(lang, _)| *lang == "en")
+            .map(|(_, body)| {
+                serde_json::from_str::<BTreeMap<String, Value>>(body)
+                    .expect("the built-in English is valid JSON")
+            })
+            .expect("English is compiled in");
+        let mut missing: Vec<String> = Vec::new();
+        for file in source_files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")) {
+            let text = std::fs::read_to_string(&file).unwrap();
+            // Test code invents keys to prove the fallback works.
+            let text = match text.find("#[cfg(test)]") {
+                Some(at) => text[..at].to_string(),
+                None => text,
+            };
+            for key in tr_calls(&text) {
+                if !english.contains_key(&key) {
+                    missing.push(format!("{}: {key}", file.display()));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "keys with no English entry ({}):\n{}",
+            missing.len(),
+            missing.join("\n")
+        );
+    }
+
+    /// Every string literal inside a `tr( … )` call, tracking nesting so the conditional
+    /// forms — `tr(if folder { "a" } else { "b" }, &[])` — are covered too.
+    fn tr_calls(text: &str) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let needle: Vec<char> = "tr(".chars().collect();
+        let mut found = Vec::new();
+        let mut i = 0;
+        while i + needle.len() <= chars.len() {
+            if chars[i..i + needle.len()] != needle[..] {
+                i += 1;
+                continue;
+            }
+            let mut depth = 1;
+            let mut j = i + needle.len();
+            while j < chars.len() && depth > 0 {
+                match chars[j] {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    // The arguments slice. `[("name", …)]` names a `{name}` hole in the
+                    // sentence, not a catalogue key, so the scan stops at it.
+                    '[' if depth == 1 => break,
+                    '"' => {
+                        let mut word = String::new();
+                        j += 1;
+                        while j < chars.len() && chars[j] != '"' {
+                            if chars[j] != '\\' {
+                                word.push(chars[j]);
+                            }
+                            j += 1;
+                        }
+                        if !word.is_empty()
+                            && word
+                                .chars()
+                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                        {
+                            found.push(word);
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            i = j;
+        }
+        found
+    }
+
+    fn source_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    out.extend(source_files(&path));
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        out
+    }
+
     #[test]
     fn placeholders_substitute_and_unknown_ones_stay_visible() {
         assert_eq!(
