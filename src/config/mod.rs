@@ -110,12 +110,12 @@ pub fn launches_file() -> Result<PathBuf> {
 /// `$XDG_DESKTOP_DIR`, else `~/.config/user-dirs.dirs`, else `~/Desktop`.
 pub fn xdg_desktop_dir() -> PathBuf {
     if let Some(v) = std::env::var_os("XDG_DESKTOP_DIR").filter(|s| !s.is_empty()) {
-        return expand_tilde(&PathBuf::from(v));
+        return expand_home(&v.to_string_lossy());
     }
     if let Some(cfg) = dirs::config_dir() {
         if let Ok(text) = std::fs::read_to_string(cfg.join("user-dirs.dirs")) {
             if let Some(p) = parse_user_dirs_desktop(&text) {
-                return expand_tilde(&PathBuf::from(p));
+                return expand_home(&p);
             }
         }
     }
@@ -141,14 +141,27 @@ fn parse_user_dirs_desktop(text: &str) -> Option<String> {
     None
 }
 
-fn expand_tilde(p: &Path) -> PathBuf {
-    let s = p.to_string_lossy();
-    if let Some(rest) = s.strip_prefix("~/") {
+/// Expand the two ways a user directory gets written. `user-dirs.dirs` spells it
+/// `XDG_DESKTOP_DIR="$HOME/Pulpit"` — a literal `$HOME`, not a tilde — and `~` is what
+/// people type into a config file. Neither is a directory name, and taking either of them
+/// literally means the desktop is "empty" on every machine that renamed its Desktop folder.
+fn expand_home(raw: &str) -> PathBuf {
+    let s = raw.trim();
+    let rest = s
+        .strip_prefix("~/")
+        .or_else(|| s.strip_prefix("$HOME/"))
+        .or_else(|| s.strip_prefix("${HOME}/"));
+    if let Some(rest) = rest {
         if let Some(home) = dirs::home_dir() {
             return home.join(rest);
         }
     }
-    p.to_path_buf()
+    if s == "~" || s == "$HOME" || s == "${HOME}" {
+        if let Some(home) = dirs::home_dir() {
+            return home;
+        }
+    }
+    PathBuf::from(s)
 }
 
 /// `[desktop]` — behaviour knobs, not state. Anything per-item lives in the state file.
@@ -276,6 +289,23 @@ XDG_DESKTOP_DIR="$HOME/Pulpit"
         );
         assert_eq!(parse_user_dirs_desktop("XDG_DESKTOP_DIR=").as_deref(), None);
         assert_eq!(parse_user_dirs_desktop(""), None);
+    }
+
+    #[test]
+    fn a_user_directory_spelled_with_home_reaches_the_home_directory() {
+        // The shape `~/.config/user-dirs.dirs` actually contains, from `xdg-user-dir
+        // DESKTOP` on a Polish desktop: the value is the literal text "$HOME/Pulpit".
+        let home = dirs::home_dir().expect("a home directory in order to test this");
+        assert_eq!(expand_home("$HOME/Pulpit"), home.join("Pulpit"));
+        assert_eq!(expand_home("${HOME}/Pulpit"), home.join("Pulpit"));
+        assert_eq!(expand_home("~/Pulpit"), home.join("Pulpit"));
+        assert_eq!(expand_home("$HOME"), home);
+        // Something already absolute, or something relative on purpose, is left alone.
+        assert_eq!(
+            expand_home("/home/other/Desktop"),
+            PathBuf::from("/home/other/Desktop")
+        );
+        assert_eq!(expand_home("./somewhere"), PathBuf::from("./somewhere"));
     }
 
     #[test]

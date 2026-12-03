@@ -175,8 +175,19 @@ impl Args {
 
         match action {
             Action::ConfigPath => {
+                // Plain output stays one path, so `$(driftwm-desktop config-path)` keeps
+                // working; `--json` adds the other two, because "why is my desktop empty"
+                // is answered by the directory the desktop is actually reading.
                 if self.json {
-                    println!("{}", serde_json::json!({ "config": paths.config }));
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "config": paths.config,
+                            "desktop_dir": paths.desktop_dir,
+                            "state": paths.state,
+                            "launches": paths.launches,
+                        })
+                    );
                 } else {
                     println!("{}", paths.config.display());
                 }
@@ -382,12 +393,32 @@ pub fn check_config(paths: &Paths, json: bool) -> Result<CheckOutcome> {
             println!("{}", paths.config.display());
         }
         if problems.is_empty() {
+            // These are menu rows, not things on the desktop — the two words that made
+            // this line read like a file count are "desktop" and "entries", so neither of
+            // them is doing what the reader needs here.
+            let seps = |rows: &[crate::config::menu_spec::Entry]| {
+                rows.iter().filter(|e| e.separator).count()
+            };
             println!(
-                "ok: {} desktop entries, {} icon entries, {} named submenu(s)",
+                "ok: {} rows in the right-click-on-the-desktop menu ({} of them separators)",
                 file.desktop_menu.len(),
-                file.icon_menu.len(),
-                file.menus.len()
+                seps(&file.desktop_menu)
             );
+            println!(
+                "    {} rows in the right-click-on-an-icon menu ({} of them separators)",
+                file.icon_menu.len(),
+                seps(&file.icon_menu)
+            );
+            println!(
+                "    {} named submenu(s): {}",
+                file.menus.len(),
+                if file.menus.is_empty() {
+                    "—".to_string()
+                } else {
+                    file.menus.keys().cloned().collect::<Vec<_>>().join(", ")
+                }
+            );
+            println!("    nothing here counts files or icons on the desktop itself");
         } else {
             for p in &problems {
                 println!("{}: {}", p.path, p.message);
