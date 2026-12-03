@@ -65,6 +65,10 @@ pub enum Action {
     Restore { name: String },
     /// Open a menu, on the desktop or on an item.
     Menu {
+        /// Open one submenu as the whole menu, by name: `apps`, `bookmarks`, or any
+        /// `[[menus.foo]]` from the config. A launcher keybinding wants the applications,
+        /// not a walk through the desktop menu to reach them.
+        submenu: Option<String>,
         /// Open the per-icon menu for this item instead of the desktop menu.
         #[arg(long)]
         icon: Option<String>,
@@ -337,10 +341,11 @@ pub fn to_command(action: &Action) -> Result<Command> {
         Action::Rearrange => Command::Rearrange,
         Action::ResetGrid => Command::ResetGrid,
         Action::Restore { name } => Command::Restore { name: name.clone() },
-        Action::Menu { icon, at } => Command::Menu {
-            root: match icon {
-                Some(_) => MenuRoot::Icon,
-                None => MenuRoot::Desktop,
+        Action::Menu { submenu, icon, at } => Command::Menu {
+            root: match (submenu, icon) {
+                (Some(sub), _) => MenuRoot::Named(sub.clone()),
+                (None, Some(_)) => MenuRoot::Icon,
+                (None, None) => MenuRoot::Desktop,
             },
             name: icon.clone(),
             screen: at.as_ref().map(|v| [v[0], v[1]]),
@@ -611,6 +616,17 @@ mod tests {
                 root: MenuRoot::Icon,
                 name: Some("a.txt".into()),
                 screen: Some([12.0, 34.0])
+            }
+        );
+        // A named submenu is a root of its own: `menu apps` opens the applications, and
+        // stops there.
+        let args = parse(["menu", "apps"]);
+        assert_eq!(
+            to_command(args.action.as_ref().unwrap()).unwrap(),
+            Command::Menu {
+                root: MenuRoot::Named("apps".into()),
+                name: None,
+                screen: None
             }
         );
     }

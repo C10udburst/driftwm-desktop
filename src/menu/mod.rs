@@ -39,6 +39,12 @@ pub enum ActionKind {
     OpenPath {
         path: PathBuf,
     },
+    /// One `[Desktop Action <id>]` of the launcher the menu was opened on, by its index in
+    /// `Actions=` — an index rather than the id, because the entry was already parsed to
+    /// draw the row and the two must not disagree about which action is which.
+    LauncherAction {
+        index: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -136,7 +142,7 @@ pub struct BuildContext<'a> {
 /// of the menu survives, which is what "strict and local" means (§9.1).
 pub fn build(root: Root, ctx: &BuildContext<'_>) -> (Vec<MenuEntry>, Vec<ValidationError>) {
     let mut errs = Vec::new();
-    let entries = build_level(
+    let mut entries = build_level(
         root.key(),
         ctx.spec.entries(root),
         1,
@@ -144,7 +150,71 @@ pub fn build(root: Root, ctx: &BuildContext<'_>) -> (Vec<MenuEntry>, Vec<Validat
         ctx,
         &mut errs,
     );
+    if root == Root::Icon {
+        if let Some(item) = ctx.item {
+            let actions = launcher_action_rows(item);
+            if !actions.is_empty() {
+                // One seam between what the person configured and what the launcher offers.
+                entries.push(MenuEntry {
+                    path: format!("launcher.{}.action-sep", item.name),
+                    label: String::new(),
+                    icon: None,
+                    kind: MenuKind::Separator,
+                    enabled: true,
+                    checked: None,
+                });
+                entries.extend(actions);
+            }
+        }
+    }
     (entries, errs)
+}
+
+/// The rows of one named submenu, opened as a root of its own.
+///
+/// `driftwm-desktop menu apps` is the reason this exists: a launcher keybinding should not
+/// have to walk the desktop menu to reach the applications. Both spellings work — a
+/// `[[menus.foo]]` table from the config, or one of the built-in dynamic lists — so the
+/// name a person types is the name the same menu has inside the tree.
+///
+/// `None` when nothing answers to the name, which is the caller's message to show, not a
+/// silent empty menu.
+pub fn build_named(name: &str, ctx: &BuildContext<'_>) -> Option<Vec<MenuEntry>> {
+    if let Some(rows) = ctx.spec.menus.get(name) {
+        let mut errs = Vec::new();
+        let entries = build_level(name, rows, 1, &mut vec![name.to_string()], ctx, &mut errs);
+        for e in errs {
+            tracing::warn!("{}: {}", e.path, e.message);
+        }
+        return Some(entries);
+    }
+    builtin::dynamic_by_name(name).map(|which| dynamic::submenu(which, ctx))
+}
+
+/// The launcher's own actions, as rows.
+///
+/// A `.desktop` file can advertise `Actions=NewWindow;Compose;` with a
+/// `[Desktop Action …]` group behind each, and a desktop that hides those is a desktop
+/// where half the applications on it are less capable than they are. They come after the
+/// configured rows, because the configuration is what the person asked for and these are
+/// what the application offered.
+pub fn launcher_action_rows(item: &crate::model::item::DesktopItem) -> Vec<MenuEntry> {
+    let Some(launcher) = item.launcher.as_ref() else {
+        return Vec::new();
+    };
+    launcher
+        .actions
+        .iter()
+        .enumerate()
+        .map(|(index, action)| MenuEntry {
+            path: format!("launcher.{}.action[{index}]", item.name),
+            label: action.name.clone(),
+            icon: action.icon.clone(),
+            kind: MenuKind::Leaf(ActionKind::LauncherAction { index }),
+            enabled: true,
+            checked: None,
+        })
+        .collect()
 }
 
 fn build_level(
@@ -425,6 +495,65 @@ mod tests {
     use crate::config::default::MENU_DEFAULT;
     use crate::config::menu_spec::ConfigFile;
     use std::path::Path;
+
+    /// A launcher that advertises two actions, and a plain file that advertises none.
+    fn launcher_item() -> crate::model::item::DesktopItem {
+        use crate::model::entry::{DesktopAction, Launcher};
+        use crate::model::item::{DesktopItem, ItemKind};
+        DesktopItem {
+            name: "browser.desktop".into(),
+            path: Path::new("/desktop/browser.desktop").to_path_buf(),
+            kind: ItemKind::Launcher,
+            display_name: "Browser".into(),
+            mime: "application/x-desktop".into(),
+            icon_candidates: vec!["web-browser".into()],
+            launcher: Some(Launcher {
+                actions: vec![
+                    DesktopAction {
+                        id: "NewWindow".into(),
+                        name: "New Window".into(),
+                        exec: Some("browser --new-window".into()),
+                        argv: vec!["browser".into(), "--new-window".into()],
+                        icon: Some("browser".into()),
+                    },
+                    DesktopAction {
+                        id: "Compose".into(),
+                        name: "Compose Mail".into(),
+                        exec: Some("browser --compose".into()),
+                        argv: vec!["browser".into(), "--compose".into()],
+                        icon: None,
+                    },
+                ],
+                ..Default::default()
+            }),
+            mtime: None,
+        }
+    }
+
+    #[test]
+    fn a_launcher_offers_its_own_actions() {
+        let rows = launcher_action_rows(&launcher_item());
+        assert_eq!(
+            rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            vec!["New Window", "Compose Mail"],
+            "the actions a .desktop file advertises belong on the menu"
+        );
+        let indices: Vec<usize> = rows
+            .iter()
+            .map(|r| match &r.kind {
+                MenuKind::Leaf(ActionKind::LauncherAction { index }) => *index,
+                other => panic!("an action row held {other:?}"),
+            })
+            .collect();
+        assert_eq!(indices, vec![0, 1], "in the order Actions= listed them");
+
+        let mut plain = launcher_item();
+        plain.launcher = None;
+        assert!(
+            launcher_action_rows(&plain).is_empty(),
+            "a text file has no actions to offer"
+        );
+    }
 
     /// The machine's locale is not part of any assertion here: these tests read English,
     /// so they ask for English.

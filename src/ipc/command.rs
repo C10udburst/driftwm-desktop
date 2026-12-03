@@ -7,11 +7,14 @@
 use serde::{Deserialize, Serialize};
 
 /// Which menu tree to open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MenuRoot {
     Desktop,
     Icon,
+    /// One submenu by name — a `[[menus.foo]]` table or a built-in dynamic list — opened as
+    /// a root, which is what `driftwm-desktop menu apps` asks for.
+    Named(String),
 }
 
 /// Everything another process may ask of the desktop.
@@ -112,6 +115,7 @@ impl Command {
                 (MenuRoot::Desktop, _) => "menu".into(),
                 (MenuRoot::Icon, Some(n)) => format!("menu icon {n}"),
                 (MenuRoot::Icon, None) => "menu icon".into(),
+                (MenuRoot::Named(sub), _) => format!("menu {sub}"),
             },
             Command::Paste => "paste".into(),
             Command::Copy { names, cut } => {

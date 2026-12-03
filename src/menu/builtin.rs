@@ -263,6 +263,14 @@ pub enum Dynamic {
     DesktopSubdirs,
 }
 
+/// The dynamic submenu a name refers to, for `driftwm-desktop menu apps`.
+pub fn dynamic_by_name(name: &str) -> Option<Dynamic> {
+    DYNAMIC
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, which)| *which)
+}
+
 pub const DYNAMIC: &[(&str, Dynamic)] = &[
     ("apps", Dynamic::Apps),
     ("open_with", Dynamic::OpenWith),

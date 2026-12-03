@@ -31,6 +31,67 @@ pub struct AppRow {
     pub id: String,
     pub name: String,
     pub icon: Option<String>,
+    /// `Categories=` from the entry, used only to decide which submenu it belongs to.
+    pub categories: Vec<String>,
+}
+
+/// The freedesktop main categories, in the order the specification lists them. A submenu
+/// per category is what turns a two-hundred-row list into one you can walk:
+/// `Desktop Menu > Apps > Office`.
+pub const MAIN_CATEGORIES: &[&str] = &[
+    "AudioVideo",
+    "Audio",
+    "Video",
+    "Development",
+    "Education",
+    "Game",
+    "Graphics",
+    "Network",
+    "Office",
+    "Settings",
+    "System",
+    "Utility",
+];
+
+/// The submenu an application belongs to.
+///
+/// One category per application — the first main one it claims, taken in the
+/// specification's order rather than the entry's, so an update to one `.desktop` file does
+/// not move an application between menus — because an application that appears in three
+/// submenus reads as three applications. Everything that claims no main category lands in
+/// `Other`, which is where an application with `Categories=` missing belongs rather than
+/// nowhere.
+pub fn primary_category(categories: &[String]) -> String {
+    MAIN_CATEGORIES
+        .iter()
+        .find(|want| categories.iter().any(|c| c == *want))
+        .map(|c| (*c).to_string())
+        .unwrap_or_else(|| "Other".to_string())
+}
+
+/// Applications grouped by `primary_category`, in specification order with `Other` last,
+/// empty groups dropped and the incoming order kept inside each group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoryGroup {
+    pub category: String,
+    pub rows: Vec<AppRow>,
+}
+
+pub fn group_by_category(rows: &[AppRow]) -> Vec<CategoryGroup> {
+    let mut order: Vec<String> = MAIN_CATEGORIES.iter().map(|c| c.to_string()).collect();
+    order.push("Other".to_string());
+    order
+        .iter()
+        .map(|category| CategoryGroup {
+            category: category.clone(),
+            rows: rows
+                .iter()
+                .filter(|r| primary_category(&r.categories) == *category)
+                .cloned()
+                .collect(),
+        })
+        .filter(|g| !g.rows.is_empty())
+        .collect()
 }
 
 /// Alphabetical, case-insensitively, deduplicated by app id, truncated to `limit`.
@@ -72,15 +133,44 @@ fn apps(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
             id: id.clone(),
             name,
             icon: themed_icon_name(&app),
+            categories: categories_of(&app),
         });
     }
-    rank_rows(rows, settings.limit)
+    // `limit` caps a submenu, not the whole applications list: twenty rows under Office and
+    // twenty under Development is browsable, while the twenty applications that happen to
+    // sort first alphabetically are not a menu, they are a lottery.
+    let ranked = rank_rows(rows, usize::MAX);
+    let leaf = |r: AppRow| MenuEntry {
+        path: format!("dynamic.apps.{}", r.id),
+        label: r.name,
+        icon: if settings.show_icon {
+            r.icon.clone()
+        } else {
+            None
+        },
+        kind: MenuKind::Leaf(ActionKind::LaunchApp { id: r.id }),
+        enabled: true,
+        checked: None,
+    };
+
+    // One category is not a hierarchy: a filtered list that is all Office belongs directly
+    // under Apps, not under Apps twice.
+    let mut groups = group_by_category(&ranked);
+    for group in groups.iter_mut() {
+        group.rows.truncate(settings.limit.max(1));
+    }
+    if groups.len() < 2 {
+        let mut flat = ranked;
+        flat.truncate(settings.limit.max(1));
+        return flat.into_iter().map(leaf).collect();
+    }
+    groups
         .into_iter()
-        .map(|r| MenuEntry {
-            path: format!("dynamic.apps.{}", r.id),
-            label: r.name,
-            icon: if settings.show_icon { r.icon } else { None },
-            kind: MenuKind::Leaf(ActionKind::LaunchApp { id: r.id }),
+        .map(|g| MenuEntry {
+            path: format!("dynamic.apps.category.{}", g.category),
+            label: g.category,
+            icon: None,
+            kind: MenuKind::Submenu(g.rows.into_iter().map(leaf).collect()),
             enabled: true,
             checked: None,
         })
@@ -96,6 +186,23 @@ fn open_with(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
     } else {
         item.mime.as_str()
     };
+    let leaf = |r: AppRow, source: &str| MenuEntry {
+        path: format!("dynamic.{source}.{}", r.id),
+        label: r.name,
+        icon: r.icon,
+        kind: MenuKind::Leaf(ActionKind::OpenWith { id: r.id }),
+        enabled: true,
+        checked: None,
+    };
+
+    // Everything that can be launched, not only what advertises this MIME type.
+    //
+    // `MimeType=` is a claim, and plenty of perfectly good applications never made it: a
+    // text editor that does not list `application/pdf` still opens a PDF the moment you hand
+    // it one. Leaving those out of the list is information nobody can act on, so the
+    // candidates that do claim the type lead — the default first — and every other
+    // application follows, under its category so that a list of three hundred is still
+    // something you can walk to.
     let mut rows: Vec<AppRow> = Vec::new();
     let mut push = |app: &gtk4::gio::AppInfo| {
         let id = app.id().map(|i| i.to_string()).unwrap_or_default();
@@ -106,6 +213,7 @@ fn open_with(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
             id,
             name: app.display_name().to_string(),
             icon: themed_icon_name(app),
+            categories: categories_of(app),
         });
     };
     if let Some(default) = gtk4::gio::AppInfo::default_for_type(mime, false) {
@@ -114,18 +222,58 @@ fn open_with(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
     for app in gtk4::gio::AppInfo::all_for_type(mime) {
         push(&app);
     }
+    let claimed: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let limit = ctx.spec.menu.apps.limit.max(1);
-    rank_rows(rows, limit)
+    let mut entries: Vec<MenuEntry> = rank_rows(rows, limit)
         .into_iter()
-        .map(|r| MenuEntry {
-            path: format!("dynamic.open_with.{}", r.id),
-            label: r.name,
-            icon: r.icon,
-            kind: MenuKind::Leaf(ActionKind::OpenWith { id: r.id }),
-            enabled: true,
-            checked: None,
-        })
-        .collect()
+        .map(|r| leaf(r, "open_with"))
+        .collect();
+
+    let mut rest: Vec<AppRow> = Vec::new();
+    for app in gtk4::gio::AppInfo::all() {
+        if !app.should_show() {
+            continue;
+        }
+        if app
+            .id()
+            .map(|i| claimed.contains(&i.to_string()))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let id = app.id().map(|i| i.to_string()).unwrap_or_default();
+        if id.is_empty() || rest.iter().any(|r| r.id == id) {
+            continue;
+        }
+        rest.push(AppRow {
+            id,
+            name: app.display_name().to_string(),
+            icon: themed_icon_name(&app),
+            categories: categories_of(&app),
+        });
+    }
+    let mut groups = group_by_category(&rank_rows(rest, usize::MAX));
+    for group in groups.iter_mut() {
+        group.rows.truncate(limit);
+    }
+    if groups.len() < 2 {
+        entries.extend(
+            groups
+                .into_iter()
+                .flat_map(|g| g.rows.into_iter().map(|r| leaf(r, "open_with"))),
+        );
+        return entries;
+    }
+
+    entries.extend(groups.into_iter().map(|g| MenuEntry {
+        path: format!("dynamic.open_with.category.{}", g.category),
+        label: g.category,
+        icon: None,
+        kind: MenuKind::Submenu(g.rows.into_iter().map(|r| leaf(r, "open_with")).collect()),
+        enabled: true,
+        checked: None,
+    }));
+    entries
 }
 
 /// The size radio rows, checked against the scope's current preset (§6).
@@ -302,7 +450,67 @@ mod tests {
             id: id.into(),
             name: name.into(),
             icon: None,
+            categories: Vec::new(),
         }
+    }
+
+    fn categorised(id: &str, name: &str, cats: &[&str]) -> AppRow {
+        AppRow {
+            id: id.into(),
+            name: name.into(),
+            icon: None,
+            categories: cats.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn an_application_belongs_to_one_category_in_the_specifications_order() {
+        // Claimed order in the file does not decide the submenu; the specification's does,
+        // and it lists Development before Utility.
+        assert_eq!(
+            primary_category(&["Utility".into(), "Development".into()]),
+            "Development"
+        );
+        assert_eq!(
+            primary_category(&["Office".into(), "Network".into()]),
+            "Network",
+            "so an office suite that also claims the network belongs to one and only one \
+             submenu"
+        );
+        assert_eq!(primary_category(&[]), "Other");
+        assert_eq!(primary_category(&["Monodevelopment".into()]), "Other");
+    }
+
+    #[test]
+    fn the_apps_list_groups_by_category_instead_of_running_down_one_column() {
+        let rows = vec![
+            categorised("a", "Abiword", &["Office"]),
+            categorised("b", "Builder", &["Development"]),
+            categorised("c", "Calc", &["Office"]),
+            categorised("d", "Mystery", &[]),
+        ];
+        let groups = group_by_category(&rows);
+        assert_eq!(
+            groups
+                .iter()
+                .map(|g| g.category.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Development", "Office", "Other"],
+            "specification order, and the uncategorized go last rather than vanish"
+        );
+        assert_eq!(
+            groups[1]
+                .rows
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Abiword", "Calc"],
+            "and inside a group the ranking still holds"
+        );
+        assert!(
+            group_by_category(&[]).is_empty(),
+            "an empty list stays empty instead of offering twelve empty submenus"
+        );
     }
 
     #[test]
@@ -431,6 +639,19 @@ mod tests {
         std::fs::remove_dir_all(&h.dir).ok();
     }
 
+    /// Every application id under a (possibly nested) apps submenu, plus the longest single
+    /// level, which is what `limit` caps.
+    fn collect_app_rows(entries: &[MenuEntry], ids: &mut Vec<String>, widest: &mut usize) {
+        *widest = (*widest).max(entries.len());
+        for entry in entries {
+            match &entry.kind {
+                MenuKind::Leaf(ActionKind::LaunchApp { id }) => ids.push(id.clone()),
+                MenuKind::Submenu(children) => collect_app_rows(children, ids, widest),
+                other => panic!("apps submenu held {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn submenus_without_a_source_come_back_empty_instead_of_failing() {
         let h = harness();
@@ -439,21 +660,22 @@ mod tests {
         let c = h.ctx();
         assert!(submenu(Dynamic::Bookmarks, &c).is_empty());
         assert!(submenu(Dynamic::OpenWith, &c).is_empty());
-        // apps depends on the host's application database; whatever it holds, ids are
-        // unique and the limit is honoured.
+        // apps depends on the host's application database. Whatever it holds, the shape is
+        // leaves or category submenus of leaves, no application appears twice, and no one
+        // list runs longer than the configured cap.
         let apps = submenu(Dynamic::Apps, &c);
-        assert!(apps.len() <= h.cfg.menu.apps.limit);
-        let mut ids: Vec<&str> = apps
-            .iter()
-            .map(|e| match &e.kind {
-                MenuKind::Leaf(ActionKind::LaunchApp { id }) => id.as_str(),
-                other => panic!("apps submenu held {other:?}"),
-            })
-            .collect();
+        let mut ids: Vec<String> = Vec::new();
+        let mut widest = 0;
+        collect_app_rows(&apps, &mut ids, &mut widest);
+        assert!(
+            widest <= h.cfg.menu.apps.limit.max(1),
+            "a submenu offered {widest} rows against a limit of {}",
+            h.cfg.menu.apps.limit
+        );
         let n = ids.len();
-        ids.sort_unstable();
+        ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), n);
+        assert_eq!(ids.len(), n, "one application, one row");
         std::fs::remove_dir_all(&h.dir).ok();
     }
 }

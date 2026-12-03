@@ -390,7 +390,7 @@ fn answer(request: &Request, server: &Server) -> Reply {
             .lock()
             .unwrap()
             .clone()
-            .map(|message| Err(format!("{message}")))
+            .map(|message| Err(message.to_string()))
     };
     match request {
         Request::State => Ok(Response::State(Box::new(state.clone()))),
@@ -470,10 +470,10 @@ fn answer(request: &Request, server: &Server) -> Reply {
                 }
             }
         },
-        Request::Pin { window, value } => match value {
-            None => Ok(Response::Pin(
-                window_mut(&mut state, window).map_or(false, |_| false),
-            )),
+        Request::Pin { value, .. } => match value {
+            // A pin query. The fake never pins anything of its own accord, so the answer is
+            // always "no"; what a client exercises here is the shape of the reply.
+            None => Ok(Response::Pin(false)),
             Some(_) => {
                 if let Some(r) = refused() {
                     return r;
@@ -562,7 +562,7 @@ fn answer(request: &Request, server: &Server) -> Reply {
                     .get(n)
                     .map(|[x, y]| Ok(Response::Bookmark { x: *x, y: *y }))
                     .unwrap_or_else(|| Err(format!("no bookmark {n}"))),
-                (Some(n), Some((x, y)), false) => Ok(Response::Bookmark { x: *x, y: *y }),
+                (Some(_), Some((x, y)), false) => Ok(Response::Bookmark { x: *x, y: *y }),
                 (Some(_), _, true) => Ok(Response::Ok),
                 (None, _, true) => Err("delete needs a name".into()),
             }

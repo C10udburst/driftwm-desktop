@@ -82,6 +82,7 @@ running desktop or a bus.
 | `menu` | `{"command":"menu","args":{"root":"desktop"}}` |
 | `menu --icon X` | `{"command":"menu","args":{"root":"icon","name":"notes.txt"}}` |
 | `menu --at X Y` | `{"command":"menu","args":{"root":"desktop","screen":[120.0,340.0]}}` |
+| `menu apps` | `{"command":"menu","args":{"root":{"named":"apps"}}}` |
 | `paste` | `{"command":"paste"}` |
 | `copy A B` | `{"command":"copy","args":{"names":["a.txt","b.txt"],"cut":false}}` |
 | `cut A` | `{"command":"copy","args":{"names":["a.txt"],"cut":true}}` |
@@ -95,8 +96,16 @@ running desktop or a bus.
 | `move-to NAME X Y` | `{"command":"move_to","args":{"name":"notes.txt","at":[-210,150]}}` |
 | `config check` | `{"command":"config_check"}` |
 
-`menu`'s `screen` is a screen point, not a canvas point: it is where the pointer was, or where
-a script wants the menu. `move-to`'s `at` is a canvas point — the visible frame centre, Y-up,
+A submenu can be the whole menu: `driftwm-desktop menu apps` opens the applications list and
+stops there, which is what a launcher keybinding wants. The name is either one of the built-in
+dynamic lists (`apps`, `open_with`, `open_in`, `icon_size`, `bookmarks`, `desktop_subdirs`) or
+any `[[menus.foo]]` table from the config, and an unknown name is an error that lists the
+names which do exist.
+
+`menu`'s point is a **canvas** point — the same units `move-to` takes, Y-up — because the
+window that draws the menu is placed by the compositor on the canvas, not on a screen. The
+surface has no way to know which output the pointer was over, and on a canvas that question
+has no answer: the canvas spans them all.
 the same space `driftwm msg move` takes.
 
 ## From a shell

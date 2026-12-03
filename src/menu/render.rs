@@ -323,6 +323,59 @@ mod tests {
         }
     }
 
+    /// What the menu surface does when a row is clicked: take the row's action name, strip
+    /// the group prefix, activate the bare name on the group. If this ever stops holding,
+    /// every row in the desktop menu goes quiet — and a silent menu row is the hardest
+    /// thing in this program to notice, because nothing is printed and nothing moves.
+    #[test]
+    fn clicking_a_row_reaches_the_entry_it_was_built_from() {
+        let tree = vec![
+            leaf("one", true),
+            MenuEntry {
+                path: "test".into(),
+                label: "sizes".into(),
+                icon: None,
+                kind: MenuKind::Submenu(vec![leaf("small", true), leaf("large", true)]),
+                enabled: true,
+                checked: None,
+            },
+        ];
+        let hits: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let rendered = {
+            let hits = hits.clone();
+            render(&tree, move |entry| {
+                hits.borrow_mut().push(entry.label.clone())
+            })
+        };
+
+        let actions: Vec<String> = rendered
+            .flattened()
+            .iter()
+            .filter_map(|row| match row {
+                Row::Item { action, .. } => Some(action.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            actions.len(),
+            3,
+            "a flattened submenu still offers its own rows to click"
+        );
+
+        for action in &actions {
+            let bare = action
+                .split_once('.')
+                .map(|(_, name)| name)
+                .unwrap_or(action);
+            rendered.actions.activate_action(bare, None);
+        }
+        assert_eq!(
+            *hits.borrow(),
+            vec!["one", "small", "large"],
+            "every row activated, the ones that came out of a submenu included"
+        );
+    }
+
     #[test]
     fn leaves_become_items_and_separators_become_section_seams() {
         let entries = vec![leaf("One", true), separator(), leaf("Two", false)];

@@ -87,6 +87,9 @@ pub struct Core {
     /// Item name → the compositor's window id, relearned from every snapshot. Ids are
     /// never durable, so this map is rebuilt rather than saved (§8).
     win_ids: HashMap<String, u64>,
+    /// The canvas point the most recent menu was opened at. A menu on the desktop has no
+    /// target item, so this is the only "here" its `%canvas_x%` and friends can mean.
+    menu_point: Option<Point>,
     /// The last point we asked the compositor for each of our windows to sit at, per
     /// window id. A report that differs from this *after* we asked is the user's drag;
     /// a report from a window we never asked about is the compositor's own initial
@@ -210,6 +213,7 @@ impl Core {
             grid,
             windows: Vec::new(),
             win_ids: HashMap::new(),
+            menu_point: None,
             placed: HashMap::new(),
             asked_size: HashMap::new(),
             reported: HashMap::new(),
@@ -616,13 +620,11 @@ impl Core {
                 self.save_positions();
                 self.place_all();
             }
-            Command::Menu { root, name, screen } => {
-                let root = match root {
-                    crate::ipc::MenuRoot::Desktop => Root::Desktop,
-                    crate::ipc::MenuRoot::Icon => Root::Icon,
-                };
-                self.open_menu(root, name, screen);
-            }
+            Command::Menu { root, name, screen } => match root {
+                crate::ipc::MenuRoot::Desktop => self.open_menu(Root::Desktop, name, screen),
+                crate::ipc::MenuRoot::Icon => self.open_menu(Root::Icon, name, screen),
+                crate::ipc::MenuRoot::Named(submenu) => self.open_named(&submenu, screen),
+            },
             Command::Paste => self.paste(),
             Command::Copy { names, cut } => {
                 let paths: Vec<PathBuf> = names
@@ -814,8 +816,23 @@ impl Core {
             return;
         };
         let clipboard = gtk4::gdk::Display::clipboard(&display);
-        if !clip::ClipState::of(&clipboard).pasteable() {
-            tracing::debug!("the clipboard holds nothing the desktop can take");
+        let state = clip::ClipState::of(&clipboard);
+        if !state.pasteable() {
+            // Wayland hands a clipboard's offer to whichever client holds the keyboard, and
+            // a desktop widget usually holds nothing. So "the clipboard looks empty" is the
+            // normal answer to a paste asked for from a terminal — the formats are not
+            // visible to us, not absent. Say it where the person can find it, because every
+            // other symptom of that is a paste that silently did nothing.
+            tracing::warn!(
+                "the clipboard offers us nothing: formats visible to this surface are \
+                 files={files} text={text} image={image} uri={uri} — on Wayland only the \
+                 focused client is shown them, so paste from a menu the compositor has \
+                 focused, or give the desktop focus first",
+                files = state.files,
+                text = state.text,
+                image = state.image,
+                uri = state.uri,
+            );
             return;
         }
         let weak = core_weak();
@@ -930,7 +947,73 @@ impl Core {
 
     fn open_menu(&mut self, root: Root, name: Option<String>, screen: Option<[f64; 2]>) {
         self.menus.close_all();
-        let item = name.as_ref().and_then(|n| self.items.get(n));
+        let (entries, problems) = self.menu_rows(name.as_deref(), |ctx| menu::build(root, ctx));
+        for problem in problems {
+            // One bad row costs one row: the menu still opens with everything else (§9.1).
+            tracing::warn!("{}: {}", problem.path, problem.message);
+        }
+        if entries.is_empty() {
+            tracing::debug!("{} holds nothing to show", root.key());
+            return;
+        }
+        self.show_menu(entries, root, name, screen);
+    }
+
+    /// One submenu as the whole menu: `driftwm-desktop menu apps`.
+    fn open_named(&mut self, submenu: &str, screen: Option<[f64; 2]>) {
+        self.menus.close_all();
+        let (entries, problems) =
+            self.menu_rows(None, |ctx| match menu::build_named(submenu, ctx) {
+                Some(rows) => (rows, Vec::new()),
+                None => (Vec::new(), Vec::new()),
+            });
+        for problem in problems {
+            tracing::warn!("{}: {}", problem.path, problem.message);
+        }
+        if entries.is_empty() {
+            // Naming the alternatives is the whole message: a menu that opens nothing and
+            // says nothing is indistinguishable from a keybinding that did not fire.
+            self.error(&format!(
+                "no submenu named \"{submenu}\". The config names {}; the built-in dynamic \
+                ones are {}.",
+                if self.cfg.menus.is_empty() {
+                    "nothing".to_string()
+                } else {
+                    self.cfg
+                        .menus
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+                menu::builtin::DYNAMIC
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            return;
+        }
+        self.show_menu(entries, Root::Desktop, None, screen);
+    }
+
+    /// The rows of a menu, with every `when`, `enabled` and dynamic source evaluated
+    /// against the item the menu was opened on. Both open paths need this, and the borrow
+    /// of `self` has to be over before either of them can show anything.
+    fn menu_rows(
+        &self,
+        name: Option<&str>,
+        build: impl FnOnce(
+            &menu::BuildContext<'_>,
+        ) -> (
+            Vec<MenuEntry>,
+            Vec<crate::config::menu_spec::ValidationError>,
+        ),
+    ) -> (
+        Vec<MenuEntry>,
+        Vec<crate::config::menu_spec::ValidationError>,
+    ) {
+        let item = name.and_then(|n| self.items.get(n));
         let is_dir = item
             .map(|i| i.kind == crate::model::item::ItemKind::Directory)
             .unwrap_or(false);
@@ -955,15 +1038,17 @@ impl Core {
             client: self.client.as_ref(),
             desktop_dir: &self.paths.desktop_dir,
         };
-        let (entries, problems) = menu::build(root, &ctx);
-        for p in problems {
-            // One bad row costs one row: the menu still opens with everything else (§9.1).
-            tracing::warn!("{}: {}", p.path, p.message);
-        }
-        if entries.is_empty() {
-            tracing::debug!("{} holds nothing to show", root.key());
-            return;
-        }
+        build(&ctx)
+    }
+
+    /// Draw the rows and put the window where the pointer was.
+    fn show_menu(
+        &mut self,
+        entries: Vec<MenuEntry>,
+        root: Root,
+        name: Option<String>,
+        screen: Option<[f64; 2]>,
+    ) {
         let weak = core_weak();
         let target = name.clone();
         let rendered = render::render(&entries, move |entry| {
@@ -975,6 +1060,7 @@ impl Core {
         }
         let surface = menus::popup_free(&rendered);
         let target = self.menu_target(root, name.as_deref(), screen);
+        self.menu_point = Some(target);
         self.menu_wanted = Some((surface.title().to_owned(), target));
         // The model and the action group must outlive this call; GTK holds the widgets, we
         // hold the `Rendered` that owns them.
@@ -1052,6 +1138,14 @@ impl Core {
         let item = name.and_then(|n| self.items.get(n));
         let path = item.map(|i| i.path.to_string_lossy().into_owned());
         let centre = item.and_then(|i| self.positions.position(&i.name));
+        // The compositor is the only thing that can say where the pointer is in canvas
+        // units, and a menu opened on the desktop has nothing else to be "at": without this
+        // fall-through, `%canvas_x%` in a desktop-menu command expanded to nothing at all.
+        let cursor = self.client.as_ref().and_then(|c| c.cursor().ok());
+        let canvas = centre
+            .map(|p| (p.0 as f64, p.1 as f64))
+            .or(self.menu_point.map(|p| (p.0 as f64, p.1 as f64)))
+            .or(cursor.as_ref().and_then(|c| c.canvas));
         menu::exec::Placeholders {
             path: path.clone(),
             file: item.map(|i| i.name.clone()),
@@ -1060,13 +1154,18 @@ impl Core {
                 .and_then(|i| i.path.parent())
                 .map(|p| p.to_string_lossy().into_owned()),
             desktop: self.paths.desktop_dir.to_string_lossy().into_owned(),
-            canvas: centre.map(|p| (p.0 as f64, p.1 as f64)),
-            screen: None,
-            output: self
-                .outputs
-                .iter()
-                .find(|o| o.active)
-                .map(|o| o.name.clone()),
+            canvas,
+            screen: cursor.as_ref().map(|c| (c.x, c.y)),
+            output: cursor
+                .as_ref()
+                .map(|c| c.output.clone())
+                .filter(|o| !o.is_empty())
+                .or_else(|| {
+                    self.outputs
+                        .iter()
+                        .find(|o| o.active)
+                        .map(|o| o.name.clone())
+                }),
             zoom: Some(self.zoom),
             uri: None,
         }
@@ -1123,6 +1222,33 @@ impl Core {
                     if let Err(e) = client.action(&format!("goto-bookmark {name}")) {
                         tracing::warn!("bookmark {name}: {e}");
                     }
+                }
+            }
+            ActionKind::LauncherAction { index } => {
+                let Some(name) = target.as_deref() else {
+                    return;
+                };
+                let Some(item) = self.items.get(name).cloned() else {
+                    return;
+                };
+                let Some(action) = item
+                    .launcher
+                    .as_ref()
+                    .and_then(|l| l.actions.get(index))
+                    .cloned()
+                else {
+                    // The entry changed on disk between drawing the menu and the click.
+                    self.error("that launcher no longer offers this action");
+                    return;
+                };
+                let spec = menu::exec::CommandSpec {
+                    argv: Some(action.argv.clone()),
+                    ..Default::default()
+                };
+                let ph = self.placeholders(target.as_deref());
+                if let Err(e) = menu::exec::spawn(&spec, &ph) {
+                    tracing::warn!("{}: {e}", action.name);
+                    self.error(&format!("{}: {e}", action.name));
                 }
             }
             ActionKind::OpenPath { path } => {

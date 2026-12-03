@@ -64,7 +64,63 @@ impl MenuSurface {
     }
 }
 
-/// The fallback: a real window under `driftwm.desktop.menu`, one row per entry, with
+/// One screen of a menu: the rows of one level, and how to get back out of it.
+///
+/// The surface cannot nest popups — a `gtk::Popover` inside a menu window is another
+/// `xdg_popup`, and driftwm answers those with `surface missing from known popups` — so a
+/// submenu is not a second window but a second page of the one window. Depth is then free:
+/// `Apps > Office > Anything` costs nothing but a page, and every page is reachable with
+/// one click and one Back row away, which is what a menu that has to live on a canvas can
+/// actually offer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    /// Stable name for the stack, derived from the path down the tree: `"2.0"`.
+    pub name: String,
+    /// The page that opened this one, so Back has somewhere to go.
+    pub parent: Option<String>,
+    /// The submenu's own label, shown as the page heading.
+    pub title: String,
+    pub rows: Vec<Row>,
+}
+
+/// Flatten the *pages*, not the rows: every submenu in the tree becomes a page, at any
+/// depth, and its parent keeps a row that walks to it.
+/// The root page's name. Not the empty string: GTK reads a missing name as "no name", and
+/// a menu that opens on no page opens nowhere.
+pub const ROOT: &str = "root";
+
+pub fn pages(rows: &[Row]) -> Vec<Page> {
+    let mut out = vec![Page {
+        name: ROOT.to_string(),
+        parent: None,
+        title: String::new(),
+        rows: rows.to_vec(),
+    }];
+    fn walk(out: &mut Vec<Page>, rows: &[Row], path: &str) {
+        for (index, row) in rows.iter().enumerate() {
+            if let Row::Submenu { label, rows, .. } = row {
+                // A bare `ROOT` in a pattern position would bind a name rather than compare
+                // the constant, so the comparison is spelled out.
+                let name = if path == ROOT {
+                    index.to_string()
+                } else {
+                    format!("{path}.{index}")
+                };
+                out.push(Page {
+                    name: name.clone(),
+                    parent: Some(path.to_string()),
+                    title: label.clone(),
+                    rows: rows.clone(),
+                });
+                walk(out, rows, &name);
+            }
+        }
+    }
+    walk(&mut out, rows, ROOT);
+    out
+}
+
+/// The fallback: a real window under `driftwm.desktop.menu`, one row per entry, with/// The fallback: a real window under `driftwm.desktop.menu`, one row per entry, with
 /// submenus flattened inline. Focusable and typeable; closes on Escape (§D7, M4 — taken
 /// when a popover cannot be placed where the cursor is).
 ///
@@ -203,6 +259,52 @@ impl OpenMenus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_submenu_becomes_a_page_rather_than_a_second_window() {
+        let tree = vec![
+            Row::Item {
+                label: "Open".into(),
+                icon: None,
+                enabled: true,
+                checked: false,
+                action: "desk.a0".into(),
+            },
+            Row::Submenu {
+                label: "Apps".into(),
+                icon: None,
+                rows: vec![
+                    Row::Item {
+                        label: "Files".into(),
+                        icon: None,
+                        enabled: true,
+                        checked: false,
+                        action: "desk.a1".into(),
+                    },
+                    Row::Submenu {
+                        label: "Office".into(),
+                        icon: None,
+                        rows: vec![Row::Heading("three levels deep".into())],
+                    },
+                ],
+            },
+        ];
+        let pages = pages(&tree);
+        assert_eq!(
+            pages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            vec!["root", "1", "1.1"],
+            "the tree's shape becomes the page names, at any depth"
+        );
+        assert_eq!(pages[0].parent, None);
+        assert_eq!(pages[1].parent.as_deref(), Some("root"));
+        assert_eq!(
+            pages[2].parent.as_deref(),
+            Some("1"),
+            "and the way back from Office is Apps, not the root"
+        );
+        assert_eq!(pages[2].title, "Office");
+        assert_eq!(pages[1].title, "Apps");
+    }
 
     #[test]
     fn every_menu_window_gets_a_title_of_its_own() {

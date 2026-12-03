@@ -34,6 +34,9 @@ show_icons = true
 
 [menu.apps]
 categories = []              # empty means every category
+# Rows per submenu, not per applications list: the Apps menu groups its entries under their
+# freedesktop category (Office, Development, …), and a cap on the whole list would cut off
+# every category after whichever happens to sort first.
 limit = 25
 show_icon = true
 filter_key = true            # type-ahead, where the surface supports one

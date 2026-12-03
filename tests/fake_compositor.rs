@@ -172,7 +172,7 @@ fn a_thousand_snapshots_arrive_and_none_of_them_is_lost_without_a_trace() {
         fake.push(|state| state.camera = (n as f64, 0.0));
     }
     wait_until("all thousand snapshots", || {
-        latest.seq() >= u64::from(PUSHES) + 1
+        latest.seq() > u64::from(PUSHES)
     });
     let last = latest.take().expect("the final snapshot");
     assert_eq!(last.camera.0, f64::from(PUSHES - 1));
