@@ -1,222 +1,347 @@
 # driftwm-desktop
 
-Modular, native desktop icons designed specifically for the **[DriftWM](https://github.com/malbiruk/driftwm)** infinite canvas Wayland compositor.
+Desktop icons for the **[DriftWM](https://github.com/malbiruk/driftwm)** infinite-canvas
+Wayland compositor — written in Rust against GTK 4 and the compositor's own IPC.
 
-Each desktop icon is an independent, frameless, transparent widget living directly on the infinite canvas. Icons pan and zoom alongside the canvas, stay organized below regular windows, and can be interactively repositioned anywhere in 2D space.
-
----
-
-## Screenshot
+Each icon is a real, frameless, transparent Wayland surface that driftwm treats as desktop
+furniture: it pans and zooms with the canvas, sits below ordinary windows, stays out of
+Alt-Tab, and is moved by the compositor rather than by us. That division is the whole design.
+A client cannot position a Wayland surface; it can ask the compositor to, and then believe
+what the compositor reports back. So the desktop keeps no idea of its own about where things
+are — it asks for a place, watches snapshots settle, and remembers the position the
+compositor ended up at, which is the position a user dragged to.
 
 ![driftwm-desktop preview](demo.png)
 
 ---
 
-## Features
+## What it does
 
-- **Infinite Canvas Native**: Each desktop launcher is a dedicated Wayland surface configured with DriftWM's `widget = true` window rule:
-  - Renders below application windows and stays off Alt-Tab.
-  - Smoothly pans and scales with the viewport camera and zoom level.
-- **Interactive 1:1 Mouse Drag & Drop**:
-  - Click and drag any desktop icon to move it seamlessly across the canvas via DriftWM IPC.
-  - Precise scale-independent tracking: motion perfectly matches cursor speed at all canvas zoom levels.
-- **External Application Drag & Drop**:
-  - Hold <kbd>Ctrl</kbd> or <kbd>Shift</kbd> while dragging to initiate a native FreeDesktop `QDrag` object with `text/uri-list`.
-  - Drop files directly into external programs like Dolphin, Visual Studio Code, web browsers, Discord, or terminals.
-- **Live Desktop Monitoring**:
-  - Automatically watches the XDG Desktop directory (`~/Desktop` or `~/Pulpit`) via `inotify` (`QFileSystemWatcher`).
-  - New files immediately appear in the grid; deleted files close their widgets; modified files update their title and icon live.
-- **Full Desktop Actions Support**:
-  - Supports FreeDesktop Desktop Entry specifications (`Actions=` and `[Desktop Action <id>]`).
-  - Web applications and desktop apps (e.g. Immich *Albums/Map/Photos*, SiYuan *Desktop/Mobile*) render all native actions in their right-click menu.
-- **Dolphin-Like Context Menu**:
-  - **Launch / Open** (with debounce to prevent accidental duplicate launches)
-  - **Open With...** (*Wybór programu* via native XDG Desktop Portal / system app chooser dialog)
-  - **Cut** & **Copy** to system clipboard (`x-special/gnome-copied-files` & URI lists)
-  - **Rename...** (in-place renaming with instant disk and widget update)
-  - **Move to Trash** (FreeDesktop trash specification via `gio trash`)
-  - **Delete Permanently**
-  - **File Properties** (via `org.freedesktop.FileManager1.ShowItemProperties` or native dialog)
-- **Automatic Multi-Process Grid Reset**:
-  - Reorganizes desktop icons into a clean 8-column camera-anchored grid using `--reset` or `--reset-positions`.
-  - Works dynamically even while another `driftwm-desktop` process is already active.
-- **MIME-Type Driven Themed Icons**:
-  - Employs FreeDesktop `shared-mime-info` (`QMimeDatabase`) with intelligent candidate fallbacks for generic filetypes (e.g. STL 3D models, PDFs, images, archives).
-- **Persistent State & Boot Race Protection**:
-  - Tracks live window coordinates into `~/.local/state/driftwm-desktop.json`.
-  - Includes initialization guards that prevent initial window manager auto-placements from overwriting saved user coordinates.
-- **Internationalization (i18n) — Translations & PRs Welcome!**:
-  - Fully dynamic JSON translation catalogs loaded from `driftwm_desktop/locales/`.
-  - Ships with English (`en`) and Polish (`pl`), auto-detected from the system locale or specified via `--lang`.
-  - Adding new languages requires no code changes — Pull Requests for additional languages are warmly welcome!
+**Icons**
+- Every file in the XDG desktop directory (`~/Desktop`, `~/Pulpit`, whatever
+  `xdg-user-dir DESKTOP` says — `$HOME/…` and `~` spellings in `user-dirs.dirs` are both
+  understood).
+- Camera-anchored grid with slot reservation, so icons land in cells instead of on top of
+  each other, and a first-free-slot search that never displaces something already placed.
+- Per-icon size presets (`sm`–`xl`), remembered per item, plus a desktop default.
+- Themed icons from `.desktop` entries and the freedesktop MIME database, with sensible
+  fallbacks for types a theme does not name.
+- Live watching of the directory: files appear, vanish and change while the desktop runs.
 
----
+**Moving them**
+- A drag hands the window to driftwm (`xdg_toplevel` move) and then *lets go*: the compositor
+  owns the gesture, the zoom mapping, the snapping and the settle animation. We read the
+  result out of the next snapshots instead of guessing a pixel-to-canvas ratio.
+- Positions save on settle, debounced, atomically (temp file plus `rename`), and a save never
+  happens for a placement we asked for ourselves.
 
-## DriftWM Window Rule Setup
+**Selecting and the clipboard**
+- Click, Ctrl+click to toggle, Shift+click for a run in scan order, with hover and selection
+  drawn on the icon itself.
+- Copy and cut offer `text/uri-list` plus the GNOME `x-special/gnome-copied-files` flag, so
+  nautilus-style file managers see cut versus copy.
+- Paste handles files, text, images and URLs; a single `http(s)` URL becomes a `.desktop`
+  link file rather than a mystery.
+- Drag *out* to other applications: hold Ctrl or Shift while dragging an icon.
+- "Open With" lists every installed application — the ones that declare this MIME type lead,
+  the rest are grouped by category — because an editor that never wrote `MimeType=` still
+  opens a PDF when you hand it one. A desktop portal handles the ask when one is running.
+- A launcher's own `[Desktop Action …]` entries appear on its menu.
 
-Add the following rule to your `~/.config/driftwm/config.toml` so the compositor pins desktop launchers to the canvas:
+**Menus**
+- Both menus are TOML: labels, icons, order, enable conditions, translations. Nothing about
+  them is compiled in — the compiled-in default *is* that file.
+- Submenus nest as deep as the config goes (`Apps > Office > …`). A submenu is a page of the
+  one menu window, because a compositor that owns the canvas answers a nested popup with a
+  refusal, and the desktop menu has to be openable from a canvas point, which no Wayland
+  client can place a popup at.
+- Anything driftwm-related in a menu is a command string with `%`-codes (`%path%`,
+  `%canvas_x%`, `%desktop%`, `%zoom%`, …), so a new compositor capability needs no release
+  from us.
+- Rows that create things ask: New Folder and New Text File prompt for a name, and New
+  Launcher is a form — name, command, icon.
 
-```toml
-[[window_rules]]
-app_id     = "driftwm.desktop"
-widget     = true
-decoration = "none"
-```
-
-To auto-start `driftwm-desktop` on login, add it to the `autostart` list in your `config.toml`:
-
-```toml
-autostart = [
-    "driftwm-desktop"
-]
-```
+**Reach**
+- `driftwm-desktop <verb>` from a shell, a script or a compositor keybinding: the CLI, D-Bus
+  (`org.driftwm.Desktop`) and the running instance all speak one `Command` enum. Name
+  ownership on the bus *is* the single-instance lock.
+- Signals for the things the desktop does unasked: `Ready`, `ItemAdded`, `ItemRemoved`,
+  `ItemRenamed`, `PositionsSaved`, `ConfigReloaded`.
+- `driftwm-desktop doctor` asserts what the desktop depends on and names the fix: directory,
+  config, state, compositor socket, whether the widget rule actually fired, whether an
+  instance is up, portal and terminal availability, language.
 
 ---
 
-## Installation & Setup Guide
+## Install
 
-### 1. NixOS Installation (Flakes)
-
-#### Step 1: Add Flake Input
-Add `driftwm-desktop` to your system's `flake.nix`:
+### Nix (flake)
 
 ```nix
 {
   inputs = {
-    nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
-    driftwm-desktop.url = "github:<your-username>/driftwm-desktop";
-    # Ensure driftwm-desktop shares your system's nixpkgs version:
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    driftwm-desktop.url = "github:malbiruk/driftwm-desktop";
     driftwm-desktop.inputs.nixpkgs.follows = "nixpkgs";
   };
 
   outputs = { self, nixpkgs, driftwm-desktop, ... }: {
-    nixosConfigurations.my-hostname = nixpkgs.lib.nixosSystem {
+    nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
       modules = [
-        # Option A: Import the bundled NixOS module:
         driftwm-desktop.nixosModules.default
-        {
-          services.driftwm-desktop.enable = true;
-        }
-
-        # Option B: Or add directly to environment.systemPackages:
-        # ({ pkgs, ... }: {
-        #   environment.systemPackages = [
-        #     driftwm-desktop.packages.${pkgs.system}.default
-        #   ];
-        # })
+        { services.driftwm-desktop.enable = true; }
       ];
     };
   };
 }
 ```
 
-#### Step 2 (Alternative): Home Manager Integration
-If you manage packages via Home Manager:
+Home Manager, or any other system package list:
 
 ```nix
-{ pkgs, ... }: {
-  home.packages = [
-    driftwm-desktop.packages.${pkgs.system}.default
-  ];
-}
+{ pkgs, driftwm-desktop, ... }:
+{ home.packages = [ driftwm-desktop.packages.${pkgs.system}.default ]; }
 ```
 
-#### Step 3 (Alternative): Using the Overlay
-You can also import the provided overlay:
+There is also `driftwm-desktop.overlays.default`, which puts `pkgs.driftwm-desktop` in scope.
 
-```nix
-{
-  nixpkgs.overlays = [
-    driftwm-desktop.overlays.default
-  ];
-  environment.systemPackages = [ pkgs.driftwm-desktop ];
-}
+### Try it without installing
+
+```console
+$ nix run github:malbiruk/driftwm-desktop      # or `nix run .` from a clone
 ```
 
----
+### From source
 
-### 2. Testing Without Installing
+Rust 1.85+, GTK 4.14+, and the usual `pkg-config`/`glib` tooling:
 
-Run instantly with `nix run`:
-
-```bash
-# Run latest directly from GitHub:
-nix run github:<your-username>/driftwm-desktop
-
-# Or run locally from this repository:
-nix run .
+```console
+$ nix-shell -p pkg-config gtk4 librsvg rustc cargo gcc --run 'cargo run'
 ```
 
 ---
 
-### 3. Non-Nix / Manual Python Setup
+## Configure driftwm
 
-Requirements:
-- Python 3.9+
-- PyQt5 & QtWayland
-- `dbus-python`
-- `glib` / `gio` (for trash and properties integration)
-- `xdg-utils`
-- `driftwm` in `$PATH`
+Icons are canvas furniture only because driftwm agrees they are. Add the rule:
 
-```bash
-git clone https://github.com/<your-username>/driftwm-desktop.git
-cd driftwm-desktop
-python3 ./driftwm-desktop
+```toml
+# ~/.config/driftwm/config.toml
+[[window_rules]]
+app_id     = "driftwm.desktop"
+widget     = "movable"
+decoration = "none"
 ```
 
----
+`widget = "movable"` is what lets a click on an icon drag it. `widget = true` pins it and the
+icons cannot be moved by hand.
 
-## CLI Options
+Windows are named so a rule can be narrower than "everything this program opens". Icons carry
+a `driftwm-desktop-icon-*` title, menus `driftwm-desktop-menu-*`, and dialogs their own human
+titles ("Rename", "New Folder"). Narrowing is worth doing: a rule that matches the desktop's
+windows broadly also catches its dialogs, and a dialog made into furniture has no keyboard
+focus and no close button.
 
-```
-usage: driftwm-desktop [-h] [--daemon] [--desktop-dir DESKTOP_DIR]
-                       [--no-daemon] [--restore-only] [--reset-positions]
-                       [--lang {en,pl}]
-
-driftwm-desktop: Modular Desktop Icons for DriftWM
-
-options:
-  -h, --help            show this help message and exit
-  --daemon              Run only the driftwm subscription daemon to track
-                        window coordinates
-  --desktop-dir DESKTOP_DIR
-                        Custom desktop directory (defaults to XDG Desktop folder)
-  --no-daemon           Do not start the background subscribe daemon with the GUI
-  --restore-only        Only restore coordinates for already running desktop windows and exit
-  --reset-positions, --reset
-                        Reset all desktop item positions to a clean default grid
-                        and update saved state (safe to run while the app is active)
-  --lang LANG           Override language code (e.g. 'en', 'pl', defaults to system locale)
+```toml
+[[window_rules]]
+app_id     = "driftwm.desktop"
+title      = "driftwm-desktop-icon-*"
+widget     = "movable"
+decoration = "none"
 ```
 
----
+Autostart it:
 
-## Internationalization & Contributing Translations
+```toml
+autostart = ["driftwm-desktop"]
+```
 
-`driftwm-desktop` uses plain JSON translation catalogs in the `driftwm_desktop/locales/` directory (e.g. `en.json`, `pl.json`). All catalogs are loaded dynamically at runtime.
-
-Pull Requests adding or refining translations for any language are warmly welcome!
-
-### Adding a New Language
-
-1. Copy `driftwm_desktop/locales/en.json` to `driftwm_desktop/locales/<language_code>.json` (for instance, `de.json`, `fr.json`, `es.json`, `uk.json`).
-2. Translate the values in the JSON file.
-3. Test your translation with `driftwm-desktop --lang <language_code>`.
-4. Submit a Pull Request!
+`driftwm-desktop doctor` tells you which of these the running session actually did.
 
 ---
 
-## Related Links & Documentation
+## Configure the desktop
 
-- **[DriftWM Official Repository](https://github.com/malbiruk/driftwm)**
-- **[DriftWM IPC Documentation](https://github.com/malbiruk/driftwm/blob/master/docs/ipc.md)**
-- **[DriftWM Window Rules Specification](https://github.com/malbiruk/driftwm/blob/master/docs/window-rules.md)**
-- **[DriftWM Desktop Icons Discussion #204](https://github.com/malbiruk/driftwm/discussions/204)**
+| File | What |
+| --- | --- |
+| `~/.config/driftwm-desktop/config.toml` | menus, grid, presets, themes |
+| `~/.local/state/driftwm-desktop.json` | positions, per-item sizes, hidden items, the dotfile toggle |
+| `$(xdg-user-dir DESKTOP)` | the icons themselves |
+
+Neither file is required. With no config the compiled-in defaults are used — and those
+defaults *are* the shipped TOML, so `config init` writes exactly what a desktop with no file
+does today:
+
+```console
+$ driftwm-desktop config init            # refuses to touch an existing file; --force overrides
+$ driftwm-desktop config check           # every problem in the file, non-zero exit if any
+$ driftwm-desktop config-path            # where it is looking
+```
+
+The file is watched: save it and the running desktop reloads its menus, grid and preset.
+
+A short tour of the settings:
+
+```toml
+[desktop]
+lang = "auto"                # or "en", "pl", any locale code
+icon_size = "md"             # sm | md | lg | xl
+show_hidden = false          # dotfiles on the desktop
+terminal = ""                # last resort for "open a terminal here", after the portal
+icon_theme = ""              # follow the system unless named
+gtk_theme = ""               # must ship gtk-4.0/gtk.css to be used at all
+save_debounce_ms = 300       # at most one state write per quiet stretch
+drag_threshold_px = 4        # motion past this starts the compositor move grab
+
+[grid]
+columns = 8
+spacing = [140, 100]         # canvas units, zoom-invariant
+origin = [-350, 250]         # first slot relative to the camera centre, Y-up
+
+[[desktop_menu]]
+action = "new_folder"
+
+[[desktop_menu]]
+label = { en = "Zoom to fit", pl = "Dopasuj zoom" }
+exec  = "driftwm msg action zoom-to-fit"   # any command string; %-codes expand first
+when  = "not has_item"                      # rows can be conditional
+enabled = "clip"                            # greyed out unless the clipboard answers
+```
+
+`--desktop-dir` points a run (and its state) at another directory, which is the easiest way to
+try the desktop without touching your real one.
 
 ---
+
+## The command line
+
+```console
+$ driftwm-desktop --help
+```
+
+| Verb | |
+| --- | --- |
+| `toggle`, `show`, `hide` | icon visibility |
+| `refresh` | re-read the desktop directory now |
+| `rearrange`, `reset-grid`, `restore NAME` | layout, and forgetting one placement |
+| `menu [SUBMENU]`, `menu --icon NAME`, `menu --at X Y` | open a menu; `menu apps` opens one submenu as the whole menu |
+| `select-all`, `deselect`, `select-rect X0 Y0 X1 Y1` | selection, for the compositor to drive |
+| `copy [NAMES]`, `cut [NAMES]`, `copy --selected`, `paste` | clipboard |
+| `icon-size [NAME] [PRESET]` | read or set a preset; `all` means every item |
+| `launch NAME [--action ACTION]` | activate a launcher |
+| `move-to NAME X Y` | place one item at a canvas point |
+| `status [--json]` | what the running desktop says about itself |
+| `doctor [--json]` | assert the environment and name the fixes |
+| `config-init`, `config-check`, `config-path` | the config file |
+| `completions SHELL` | bash, zsh, fish, nushell, tcsh |
+| `quit` | ask the desktop to exit |
+
+Global flags: `--config PATH`, `--desktop-dir PATH`, `--lang LOCALE`, `--json`, `--dry-run`,
+`--log-file PATH`, `-V`.
+
+Every verb runs against the instance that owns `org.driftwm.Desktop`; if none does, the verb
+says so and exits 3, rather than quietly starting a second desktop. Full protocol, `%-code`
+list and D-Bus signals: **[docs/ipc.md](docs/ipc.md)**.
+
+---
+
+## Keyboard and mouse
+
+Typed keys reach the desktop only if the compositor gives one of its windows keyboard focus,
+and these are desktop widgets, so driftwm may decline forever. Every keyboard action therefore
+has a verb, and a verb can be bound anywhere:
+
+```toml
+[[keybind]]
+keys = "SUPER+a"
+exec = "driftwm-desktop select-all"
+
+[[keybind]]
+keys = "SUPER+c"
+exec = "driftwm-desktop copy --selected"
+```
+
+Binding `Ctrl+a` or `Ctrl+c` globally is not recommended: it takes the keystroke from every
+terminal on the machine.
+
+A rubber band is the same division of labour. A press on empty canvas is a press on the
+compositor — no client under it is told anything — so driftwm draws the band and ends the
+gesture with one call: `driftwm-desktop select-rect X0 Y0 X1 Y1`, canvas coordinates, either
+corner order (negative numbers are normal), and an icon is inside when its centre is.
+
+When a widget *does* have focus, the desktop answers these itself: click, Ctrl+click,
+Shift+click, Ctrl+A, Ctrl+C/X/V, Delete, F2, Escape.
+
+---
+
+## Translations
+
+English is compiled in; every other language is a JSON file, loaded at runtime from
+`$XDG_DATA_HOME/driftwm-desktop/locales`, `XDG_DATA_DIRS`, `$XDG_CONFIG_HOME/driftwm-desktop/locales`,
+or `$DRIFTWM_DESKTOP_DATADIR/locales`. `en` and `pl` ship in the box. A missing key falls back
+to English, and an unknown one prints itself rather than vanishing — and a test walks the
+source reading the first argument of every `tr( … )` call, so a label cannot be written without
+an English entry beside it.
+
+To add a language: copy `assets/locales/en.json` to `xx.json`, translate the values, and send
+a pull request. No code changes, no rebuild.
+
+---
+
+## Troubleshooting
+
+Start with the one command that reads all of this for you:
+
+```console
+$ driftwm-desktop doctor
+```
+
+| Symptom | |
+| --- | --- |
+| `… already owned by another driftwm-desktop` | an instance is running; use its verbs, or `driftwm-desktop quit` |
+| Icons appear as ordinary windows, in Alt-Tab | the widget rule did not match — `doctor`'s `widget-rule` check prints the exact rule to add |
+| A dialog will not close, or its buttons do nothing | that window is furniture: the rule matches dialogs too. Narrow it by title (see above) |
+| A menu opens in the middle of the screen instead of at the pointer | there is no compositor socket, so nothing could place it |
+| Paste does nothing | Wayland shows a clipboard's contents only to the client holding the keyboard. The journal says which formats were visible; a menu the compositor has focused can read them, a terminal cannot |
+| The desktop is empty but the directory is not | `config-path --json` prints the directory actually in use; `user-dirs.dirs` is read with `$HOME/…` and `~/…` both understood |
+
+Logs go to the journal (or `--log-file`). `RUST_LOG=driftwm_desktop=debug` turns on the
+detail, including every menu row clicked and every dialog answer.
+
+---
+
+## Development
+
+```console
+$ nix-shell -p pkg-config gtk4 librsvg rustc cargo gcc   --run 'cargo test --all-targets'
+$ nix-shell -p rustc cargo clippy pkg-config gtk4 librsvg gcc --run 'cargo clippy --all-targets -- -D warnings'
+$ nix-shell -p rustfmt --run 'rustfmt --edition 2021 $(find src tests -name "*.rs")'
+```
+
+Unit tests hold the parts that need nothing: the grid's slot arithmetic, the position store's
+round-trip and legacy eviction, the config validator, the paste planner, refusal
+classification, the menu builder and its expressions, the shell-quoting of `%-code`
+expansion. Integration tests run the real client and subscriber against a **scripted
+compositor** — a fake that speaks the NDJSON protocol over a real Unix socket, and can refuse
+in each of the ways driftwm refuses, lag, and push a thousand frames while you watch the
+latest-wins coalescing. Fixtures record wire shapes, so a protocol change breaks a test rather
+than a session.
+
+`./debug.sh` runs the whole stack nested — weston, then driftwm with the config in
+`debug/driftwm.toml`, then the desktop against a scratch desktop directory — which is the only
+way to see what the compositor really did with a placement.
+
+---
+
+## Related
+
+- [DriftWM](https://github.com/malbiruk/driftwm) — the compositor
+- [DriftWM IPC](https://github.com/malbiruk/driftwm/blob/master/docs/ipc.md) — the protocol this speaks
+- [docs/ipc.md](docs/ipc.md) — this desktop's own bus interface and CLI contract
+- [docs/gui-framework.md](docs/gui-framework.md) — the GTK 4 spike, with the measurements
+- [PLAN.md](PLAN.md) — the rewrite plan this implements, decisions included
 
 ## License
 
-This project is licensed under the GNU General Public License v3.0 ([GPL-3.0](LICENSE)).
+GPL-3.0-only. See [LICENSE](LICENSE).

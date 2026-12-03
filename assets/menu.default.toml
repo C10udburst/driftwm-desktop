@@ -172,14 +172,20 @@ when = "dir"
 action = "open_with"
 when = "file"
 
+# One row for "go to where this is", and it says different things to a folder and to a
+# file: open the folder itself, or show the file inside its folder. Both rows on a file are
+# the same act twice, and a terminal opened "here" for a file has no here to open.
 [[icon_menu]]
 action = "open_in_files"
+when = "dir"
 
 [[icon_menu]]
 action = "reveal"
+when = "file"
 
 [[icon_menu]]
 action = "open_terminal_here"
+when = "dir"
 
 [[icon_menu]]
 separator = true

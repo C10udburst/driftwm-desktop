@@ -39,12 +39,6 @@ pub enum ActionKind {
     OpenPath {
         path: PathBuf,
     },
-    /// One `[Desktop Action <id>]` of the launcher the menu was opened on, by its index in
-    /// `Actions=` — an index rather than the id, because the entry was already parsed to
-    /// draw the row and the two must not disagree about which action is which.
-    LauncherAction {
-        index: usize,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -150,23 +144,6 @@ pub fn build(root: Root, ctx: &BuildContext<'_>) -> (Vec<MenuEntry>, Vec<Validat
         ctx,
         &mut errs,
     );
-    if root == Root::Icon {
-        if let Some(item) = ctx.item {
-            let actions = launcher_action_rows(item);
-            if !actions.is_empty() {
-                // One seam between what the person configured and what the launcher offers.
-                entries.push(MenuEntry {
-                    path: format!("launcher.{}.action-sep", item.name),
-                    label: String::new(),
-                    icon: None,
-                    kind: MenuKind::Separator,
-                    enabled: true,
-                    checked: None,
-                });
-                entries.extend(actions);
-            }
-        }
-    }
     (entries, errs)
 }
 
@@ -189,32 +166,6 @@ pub fn build_named(name: &str, ctx: &BuildContext<'_>) -> Option<Vec<MenuEntry>>
         return Some(entries);
     }
     builtin::dynamic_by_name(name).map(|which| dynamic::submenu(which, ctx))
-}
-
-/// The launcher's own actions, as rows.
-///
-/// A `.desktop` file can advertise `Actions=NewWindow;Compose;` with a
-/// `[Desktop Action …]` group behind each, and a desktop that hides those is a desktop
-/// where half the applications on it are less capable than they are. They come after the
-/// configured rows, because the configuration is what the person asked for and these are
-/// what the application offered.
-pub fn launcher_action_rows(item: &crate::model::item::DesktopItem) -> Vec<MenuEntry> {
-    let Some(launcher) = item.launcher.as_ref() else {
-        return Vec::new();
-    };
-    launcher
-        .actions
-        .iter()
-        .enumerate()
-        .map(|(index, action)| MenuEntry {
-            path: format!("launcher.{}.action[{index}]", item.name),
-            label: action.name.clone(),
-            icon: action.icon.clone(),
-            kind: MenuKind::Leaf(ActionKind::LauncherAction { index }),
-            enabled: true,
-            checked: None,
-        })
-        .collect()
 }
 
 fn build_level(
@@ -496,65 +447,6 @@ mod tests {
     use crate::config::menu_spec::ConfigFile;
     use std::path::Path;
 
-    /// A launcher that advertises two actions, and a plain file that advertises none.
-    fn launcher_item() -> crate::model::item::DesktopItem {
-        use crate::model::entry::{DesktopAction, Launcher};
-        use crate::model::item::{DesktopItem, ItemKind};
-        DesktopItem {
-            name: "browser.desktop".into(),
-            path: Path::new("/desktop/browser.desktop").to_path_buf(),
-            kind: ItemKind::Launcher,
-            display_name: "Browser".into(),
-            mime: "application/x-desktop".into(),
-            icon_candidates: vec!["web-browser".into()],
-            launcher: Some(Launcher {
-                actions: vec![
-                    DesktopAction {
-                        id: "NewWindow".into(),
-                        name: "New Window".into(),
-                        exec: Some("browser --new-window".into()),
-                        argv: vec!["browser".into(), "--new-window".into()],
-                        icon: Some("browser".into()),
-                    },
-                    DesktopAction {
-                        id: "Compose".into(),
-                        name: "Compose Mail".into(),
-                        exec: Some("browser --compose".into()),
-                        argv: vec!["browser".into(), "--compose".into()],
-                        icon: None,
-                    },
-                ],
-                ..Default::default()
-            }),
-            mtime: None,
-        }
-    }
-
-    #[test]
-    fn a_launcher_offers_its_own_actions() {
-        let rows = launcher_action_rows(&launcher_item());
-        assert_eq!(
-            rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
-            vec!["New Window", "Compose Mail"],
-            "the actions a .desktop file advertises belong on the menu"
-        );
-        let indices: Vec<usize> = rows
-            .iter()
-            .map(|r| match &r.kind {
-                MenuKind::Leaf(ActionKind::LauncherAction { index }) => *index,
-                other => panic!("an action row held {other:?}"),
-            })
-            .collect();
-        assert_eq!(indices, vec![0, 1], "in the order Actions= listed them");
-
-        let mut plain = launcher_item();
-        plain.launcher = None;
-        assert!(
-            launcher_action_rows(&plain).is_empty(),
-            "a text file has no actions to offer"
-        );
-    }
-
     /// The machine's locale is not part of any assertion here: these tests read English,
     /// so they ask for English.
     fn english() -> I18n {
@@ -577,6 +469,48 @@ mod tests {
             client: None,
             desktop_dir: Path::new("/tmp"),
         }
+    }
+
+    /// The end of the line that "menus are data, not code" has to survive: the shipped
+    /// menus, built for real, must still *have* submenus. A surface that flattened them is
+    /// indistinguishable from a config that never nested anything, and the person sees one
+    /// long column and calls the desktop broken.
+    #[test]
+    fn the_shipped_menus_still_nest() {
+        let i18n = english();
+        let cfg = spec(MENU_DEFAULT);
+        for root in [Root::Desktop, Root::Icon] {
+            let c = ctx(&cfg, &i18n, Visibility::default());
+            let (entries, problems) = build(root, &c);
+            assert!(problems.is_empty(), "{}: {problems:?}", root.key());
+            // The desktop menu nests three ways over (`Views > Bookmarks`, and `Apps` under
+            // any host with two categories); the icon menu two (`Icon Size`), which is all
+            // it asks for. Either collapsing to one column is the regression.
+            let want = match root {
+                Root::Desktop => 3,
+                Root::Icon => 2,
+            };
+            assert_eq!(
+                depth(&entries),
+                want,
+                "{} is {} deep instead of {} — a flat column is the bug this guards",
+                root.key(),
+                depth(&entries),
+                want
+            );
+        }
+    }
+
+    /// How deep a tree goes: 1 is a flat list, 2 once anything nests.
+    fn depth(entries: &[MenuEntry]) -> usize {
+        1 + entries
+            .iter()
+            .map(|e| match &e.kind {
+                MenuKind::Submenu(children) => depth(children),
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     fn labels(entries: &[MenuEntry]) -> Vec<String> {

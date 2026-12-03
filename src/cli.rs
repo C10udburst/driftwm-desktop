@@ -72,7 +72,7 @@ pub enum Action {
         /// Open the per-icon menu for this item instead of the desktop menu.
         #[arg(long)]
         icon: Option<String>,
-        /// Screen point to open at, as two numbers; defaults to the pointer.
+        /// Canvas point to open at, as two numbers (Y-up); defaults to the pointer.
         #[arg(long, num_args = 2, value_names = ["X", "Y"])]
         at: Option<Vec<f64>>,
     },
@@ -133,6 +133,14 @@ pub enum Action {
     ConfigCheck,
     /// Print the config file path in use.
     ConfigPath,
+    /// Write the built-in default menus and settings to the config path, and exit. The
+    /// defaults are compiled in, so this is a starting point rather than a requirement: a
+    /// desktop with no config file at all works, and reads the same rows this writes.
+    ConfigInit {
+        /// Replace a config file that is already there.
+        #[arg(long)]
+        force: bool,
+    },
     /// Print what the running desktop says about itself.
     Status,
     /// Assert what the desktop needs and say what to fix (§10): the directory, the config,
@@ -225,6 +233,18 @@ impl Args {
                     );
                 } else {
                     println!("{}", paths.config.display());
+                }
+                Ok(Invocation::Handled)
+            }
+            Action::ConfigInit { force } => {
+                let written = init_config(&paths, force)?;
+                if self.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "config": written, "written": true })
+                    );
+                } else {
+                    println!("{}", written.display());
                 }
                 Ok(Invocation::Handled)
             }
@@ -423,14 +443,36 @@ pub fn to_command(action: &Action) -> Result<Command> {
             at: [*x, *y],
         },
         // Handled before this point; listed so a new verb cannot silently fall through.
-        Action::Completions { .. } | Action::ConfigCheck | Action::ConfigPath => {
-            return Err(Error::other("this verb answers itself"))
-        }
+        Action::Completions { .. }
+        | Action::ConfigCheck
+        | Action::ConfigPath
+        | Action::ConfigInit { .. } => return Err(Error::other("this verb answers itself")),
         Action::Status => return Err(Error::other("status reads the bus directly")),
         // Nothing to forward: `doctor` asks the machine, not the running desktop, and it is
         // worth running precisely when nothing owns the bus name.
         Action::Doctor => return Err(Error::other("doctor reads the machine directly")),
     })
+}
+
+/// Write the built-in default config, and refuse to do it twice by accident.
+///
+/// The refusal is the point. A person who has spent an evening on their menus must not lose
+/// them to a stray `config init` — the file is theirs once it exists, and overwriting it has
+/// to be something they asked for by name.
+pub fn init_config(paths: &Paths, force: bool) -> Result<PathBuf> {
+    if let Some(parent) = paths.config.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| Error::io("create the config directory", e))?;
+    }
+    if paths.config.exists() && !force {
+        return Err(Error::other(format!(
+            "{} already exists; pass --force to replace it",
+            paths.config.display()
+        )));
+    }
+    std::fs::write(&paths.config, crate::config::default::MENU_DEFAULT)
+        .map_err(|e| Error::io("write the config", e))?;
+    tracing::info!("wrote {}", paths.config.display());
+    Ok(paths.config.clone())
 }
 
 /// The `config check` report. `invalid` counts problems that would drop an entry.
@@ -622,6 +664,41 @@ mod tests {
             let got = to_command(args.action.as_ref().unwrap()).unwrap();
             assert_eq!(got, want, "{argv:?}");
         }
+    }
+
+    #[test]
+    fn config_init_writes_once_and_then_refuses() {
+        let dir = std::env::temp_dir().join(format!("dwinit-{}", std::process::id()));
+        let paths = Paths {
+            config: dir.join("driftwm-desktop").join("config.toml"),
+            desktop_dir: dir.clone(),
+            state: dir.join("state.json"),
+        };
+        let written = init_config(&paths, false).unwrap();
+        assert!(written.exists());
+        // What it writes is what the daemon compiles in, so the file and the built-in
+        // default cannot drift apart.
+        assert_eq!(
+            std::fs::read_to_string(&written).unwrap(),
+            crate::config::default::MENU_DEFAULT
+        );
+        // The written file must parse as a config, not merely exist.
+        let (parsed, from_user) = ConfigFile::load(&written).unwrap();
+        assert!(from_user, "the file was read, not defaulted");
+        assert!(!parsed.desktop_menu.is_empty());
+
+        // The person's file is theirs: the second init is refused, not silently merged,
+        // not truncated, not ignored.
+        std::fs::write(&written, "# mine\n").unwrap();
+        assert!(init_config(&paths, false).is_err());
+        assert_eq!(std::fs::read_to_string(&written).unwrap(), "# mine\n");
+
+        assert!(init_config(&paths, true).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(&written).unwrap(),
+            crate::config::default::MENU_DEFAULT
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

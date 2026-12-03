@@ -1292,33 +1292,6 @@ impl Core {
                     }
                 }
             }
-            ActionKind::LauncherAction { index } => {
-                let Some(name) = target.as_deref() else {
-                    return;
-                };
-                let Some(item) = self.items.get(name).cloned() else {
-                    return;
-                };
-                let Some(action) = item
-                    .launcher
-                    .as_ref()
-                    .and_then(|l| l.actions.get(index))
-                    .cloned()
-                else {
-                    // The entry changed on disk between drawing the menu and the click.
-                    self.error("that launcher no longer offers this action");
-                    return;
-                };
-                let spec = menu::exec::CommandSpec {
-                    argv: Some(action.argv.clone()),
-                    ..Default::default()
-                };
-                let ph = self.placeholders(target.as_deref());
-                if let Err(e) = menu::exec::spawn(&spec, &ph) {
-                    tracing::warn!("{}: {e}", action.name);
-                    self.error(&format!("{}: {e}", action.name));
-                }
-            }
             ActionKind::OpenPath { path } => {
                 if let Err(e) = actions::open_path(&path) {
                     self.error(&e.to_string());
