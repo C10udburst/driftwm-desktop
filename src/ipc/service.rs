@@ -127,9 +127,12 @@ pub fn forward(cmd: &Command) -> Result<String> {
         let conn = zbus::Connection::session()
             .await
             .map_err(|e| Error::NoSession(e.to_string()))?;
+        if !name_taken(&conn).await {
+            return Err(Error::NoInstance("nobody owns org.driftwm.Desktop"));
+        }
         let proxy = zbus::Proxy::new(&conn, BUS_NAME, OBJECT_PATH, INTERFACE)
             .await
-            .map_err(|_e| Error::NoInstance("nobody owns org.driftwm.Desktop"))?;
+            .map_err(|e| Error::other(format!("proxy: {e}")))?;
         let reply: String = proxy
             .call("Run", &(json,))
             .await
@@ -144,9 +147,12 @@ pub fn remote_status() -> Result<Value> {
         let conn = zbus::Connection::session()
             .await
             .map_err(|e| Error::NoSession(e.to_string()))?;
+        if !name_taken(&conn).await {
+            return Err(Error::NoInstance("nobody owns org.driftwm.Desktop"));
+        }
         let proxy = zbus::Proxy::new(&conn, BUS_NAME, OBJECT_PATH, INTERFACE)
             .await
-            .map_err(|_e| Error::NoInstance("nobody owns org.driftwm.Desktop"))?;
+            .map_err(|e| Error::other(format!("proxy: {e}")))?;
         let text: String = proxy
             .call("Status", &())
             .await
@@ -155,14 +161,31 @@ pub fn remote_status() -> Result<Value> {
     })
 }
 
+/// Does the bus have an owner for our name *right now*?
+///
+/// `zbus::Proxy::new` builds a lazy handle and never asks the bus whether the destination
+/// exists, so "the proxy was built" means "there is a session bus" — which is true even on a
+/// machine where no desktop is running. Asking the bus daemon itself is the only answer that
+/// means anything; getting this wrong turns the single-instance lock into a refusal to start.
+async fn name_taken(conn: &zbus::Connection) -> bool {
+    let Ok(name) = zbus::names::BusName::try_from(BUS_NAME) else {
+        return false;
+    };
+    match zbus::fdo::DBusProxy::new(conn).await {
+        Ok(dbus) => dbus.name_has_owner(name).await.unwrap_or(false),
+        Err(e) => {
+            tracing::warn!("cannot ask the bus who owns {BUS_NAME}: {e}");
+            false
+        }
+    }
+}
+
 /// Is a desktop already running? Used by the CLI to decide between forwarding and
-/// starting the daemon itself.
+/// starting the daemon itself, and by the daemon to refuse a second canvas.
 pub fn instance_up() -> bool {
     zbus::block_on(async {
         match zbus::Connection::session().await {
-            Ok(conn) => zbus::Proxy::new(&conn, BUS_NAME, OBJECT_PATH, INTERFACE)
-                .await
-                .is_ok(),
+            Ok(conn) => name_taken(&conn).await,
             Err(_) => false,
         }
     })

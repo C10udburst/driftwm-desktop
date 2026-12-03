@@ -1288,12 +1288,24 @@ fn launch_key(item: &DesktopItem) -> String {
 /// session bus that is up and not answering must never be able to stop a desktop starting.
 /// So a silent bus answers "no", and this instance carries on without the lock.
 fn already_running() -> bool {
+    answered_within(
+        std::time::Duration::from_millis(1500),
+        crate::ipc::service::instance_up,
+    )
+}
+
+/// Run a question on a worker thread and stop waiting for it at `budget`. The answer on
+/// timeout is `false`: every caller here asks permission to do the useful thing, so a
+/// question nobody answers must not become a reason to do nothing.
+fn answered_within(
+    budget: std::time::Duration,
+    question: impl FnOnce() -> bool + Send + 'static,
+) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(crate::ipc::service::instance_up());
+        let _ = tx.send(question());
     });
-    rx.recv_timeout(std::time::Duration::from_millis(1500))
-        .unwrap_or(false)
+    rx.recv_timeout(budget).unwrap_or(false)
 }
 
 pub fn run(_args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Result<()> {
@@ -1392,4 +1404,34 @@ pub fn run(_args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Resu
     drop(core);
     tracing::debug!("driftwm-desktop stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::answered_within;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_answer_is_heard() {
+        assert!(answered_within(Duration::from_secs(5), || true));
+        assert!(!answered_within(Duration::from_secs(5), || false));
+    }
+
+    #[test]
+    fn a_question_nobody_answers_is_answered_no() {
+        // The bus could be up and deaf; that is not a reason a desktop cannot start, and
+        // it is certainly not a reason to sit here forever. This is the property that a
+        // wrong answer to "is another instance running?" turned into a hung start.
+        let start = Instant::now();
+        let heard = answered_within(Duration::from_millis(120), || {
+            std::thread::sleep(Duration::from_secs(3600));
+            true
+        });
+        assert!(!heard, "a timeout answers no");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "and answers it at the deadline, not whenever: {:?}",
+            start.elapsed()
+        );
+    }
 }
