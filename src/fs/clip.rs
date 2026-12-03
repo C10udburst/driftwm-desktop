@@ -1,0 +1,469 @@
+//! The clipboard, as content providers (§D6).
+//!
+//! Offering: `text/uri-list` *and* the KDE/GNOME cut flag in `x-special/gnome-copied-files`,
+//! unioned so a file manager sees both. Reading: probe the formats the clipboard offers,
+//! then read whichever one we can use — files first, then an image, then text.
+//!
+//! The provider construction and the format probes are pure enough to unit-test; the
+//! asynchronous reads need a display and run inside the harness.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gtk4::gdk::prelude::*;
+
+use crate::error::{Error, Result};
+
+/// The KDE/GNOME cut-and-paste flag, whose body is `"cut:"` or `"copy:"` followed by the
+/// URI list. `trash`-aware file managers read this to decide between move and copy.
+pub const COPIED_FILES_MIME: &str = "x-special/gnome-copied-files";
+pub const URI_LIST_MIME: &str = "text/uri-list";
+
+/// What we can do with the clipboard right now, from its advertised formats alone — no
+/// bytes read, which is what makes `enabled = "clip"` cheap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClipState {
+    pub files: bool,
+    pub text: bool,
+    pub image: bool,
+    pub uri: bool,
+}
+
+impl ClipState {
+    /// Anything the desktop can accept at all (§6.1's "anything else is a no-op").
+    pub fn pasteable(&self) -> bool {
+        self.files || self.text || self.image || self.uri
+    }
+
+    /// Read the advertised formats of a clipboard. Safe to call on the UI thread at any
+    /// time: it consults the provider we already hold, no round trip.
+    pub fn of(clipboard: &gtk4::gdk::Clipboard) -> ClipState {
+        let formats = clipboard.formats();
+        let contains = |mime: &str| formats.contain_mime_type(mime);
+        let image = ["image/png", "image/jpeg", "image/bmp", "image/tiff", "image/webp"]
+            .iter()
+            .any(|m| contains(m));
+        ClipState {
+            files: contains(COPIED_FILES_MIME) || contains(URI_LIST_MIME),
+            text: contains("text/plain") || contains("UTF8_STRING") || contains("STRING"),
+            image,
+            uri: contains("text/html") || contains("x-special/gnome-icon-list"),
+        }
+    }
+}
+
+/// The clipboard's usable content, after the bytes have been read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipContent {
+    Nothing,
+    /// A file list, with the cut flag from `x-special/gnome-copied-files` when present.
+    Files { paths: Vec<PathBuf>, cut: bool },
+    /// A screenshot or browser image: no source file to copy from, so §6.1 asks for a name.
+    Image { bytes: Vec<u8>, mime: String },
+    Text(String),
+    /// A single `http(s)` URI, which becomes a `.desktop` link file.
+    Url(String),
+}
+
+/// Build the provider for a copy or cut of `paths`: the URI list plus the cut flag,
+/// unioned so both spellings are offered at once.
+pub fn offer(clipboard: &gtk4::gdk::Clipboard, paths: &[PathBuf], cut: bool) -> Result<()> {
+    if paths.is_empty() {
+        return Err(Error::other("nothing to copy"));
+    }
+    let uris: Vec<String> = paths.iter().map(|p| file_uri(p)).collect();
+    let uri_provider = gtk4::gdk::ContentProvider::for_value(&uris.to_value());
+    let flag = if cut { b"cut:".as_slice() } else { b"copy:".as_slice() };
+    let mut body = Vec::with_capacity(flag.len() + uris.iter().map(|u| u.len() + 1).sum::<usize>());
+    body.extend_from_slice(flag);
+    for u in &uris {
+        body.extend_from_slice(u.as_bytes());
+        body.push(b'\n');
+    }
+    let flag_provider = gtk4::gdk::ContentProvider::for_bytes(COPIED_FILES_MIME, &gtk4::glib::Bytes::from(&body));
+    let union = gtk4::gdk::ContentProvider::new_union(&[uri_provider, flag_provider]);
+    clipboard.set_content(Some(&union));
+    Ok(())
+}
+
+/// `file://` URI for a path (percent-encoded by GLib, as `text/uri-list` requires).
+pub fn file_uri(path: &Path) -> String {
+    gtk4::gio::File::for_path(path).uri().to_string()
+}
+
+/// Parse a `text/uri-list` body: one URI per line, `#` comments and CR ignored, only
+/// `file:` URIs become paths.
+pub fn parse_uri_list(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim().trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(path) = uri_to_path(line) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// `file:///a%20b` → `/a b`; anything else is not a local path. `file://host/path` is
+/// refused: a remote host is not this desktop, and pasting one would write a file we
+/// cannot read.
+pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let decoded = gtk4::glib::uri_unescape_string(rest, None::<&str>)?;
+    if decoded.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(decoded.to_string()))
+}
+
+/// The path a `x-special/gnome-copied-files` body refers to, and whether it says cut.
+pub fn parse_copied_files(text: &str) -> (bool, Vec<PathBuf>) {
+    let (cut, body) = match text.split_once(':') {
+        Some(("cut", rest)) => (true, rest),
+        Some(("copy", rest)) => (false, rest),
+        // Some tools write a bare URI list under this mime type.
+        _ => (false, text),
+    };
+    (cut, parse_uri_list(body))
+}
+
+/// The first `http(s)` URI a clipboard body mentions, if any.
+pub fn first_http_uri(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        let trimmed = token.trim_matches(|c| c == '<' || c == '>' || c == ',' || c == '"');
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Turn whatever was read off the clipboard into a [`ClipContent`]. Pure, and the whole
+/// decision table of §6.1 in one place: files beat an image, an image beats text.
+pub fn classify(
+    copied_files: Option<String>,
+    uri_list: Option<String>,
+    image: Option<(Vec<u8>, String)>,
+    text: Option<String>,
+) -> ClipContent {
+    if let Some(body) = copied_files {
+        let (cut, paths) = parse_copied_files(&body);
+        if !paths.is_empty() {
+            return ClipContent::Files { paths, cut };
+        }
+    }
+    if let Some(list) = uri_list {
+        let paths = parse_uri_list(&list);
+        if !paths.is_empty() {
+            return ClipContent::Files { paths, cut: false };
+        }
+    }
+    if let Some((bytes, mime)) = image {
+        if !bytes.is_empty() {
+            return ClipContent::Image { bytes, mime };
+        }
+    }
+    if let Some(body) = text {
+        if !body.trim().is_empty() {
+            // A clipboard holding exactly one http(s) URI is a link, not a note (§6.1).
+            if let Some(url) = first_http_uri(body.trim()) {
+                if url == body.trim() {
+                    return ClipContent::Url(url);
+                }
+            }
+            return ClipContent::Text(body);
+        }
+    }
+    ClipContent::Nothing
+}
+
+/// Read the clipboard into a [`ClipContent`] and hand it to `on_done` on the UI thread.
+///
+/// Every read is asynchronous by nature (another process owns the bytes); the format
+/// probe already told us which of them are worth asking for, so a clipboard with nothing
+/// usable costs no round trip. Reads run in parallel and the first shapes to arrive win
+/// the `classify` precedence, so a slow source cannot make the paste wait for it.
+pub fn read<F>(clipboard: &gtk4::gdk::Clipboard, on_done: F)
+where
+    F: FnOnce(ClipContent) + 'static,
+{
+    let state = ClipState::of(clipboard);
+    if !state.pasteable() {
+        on_done(ClipContent::Nothing);
+        return;
+    }
+
+    let shared = Rc::new(RefCell::new(Partial::default()));
+    let joiner = Joiner {
+        shared: Rc::clone(&shared),
+        done: Rc::new(RefCell::new(Some(Box::new(on_done)))),
+    };
+
+    if state.files {
+        joiner.ask(COPIED_FILES_MIME, Slot::Copied);
+        joiner.ask(URI_LIST_MIME, Slot::Uris);
+    }
+    if state.image {
+        joiner.ask_image(&[
+            "image/png",
+            "image/jpeg",
+            "image/bmp",
+            "image/tiff",
+            "image/webp",
+        ]);
+    }
+    if state.text && !state.files {
+        joiner.ask("text/plain", Slot::Text);
+    }
+    joiner.settle_if_nobody();
+}
+
+/// Which of the four shapes a read fills.
+#[derive(Clone, Copy)]
+enum Slot {
+    Copied,
+    Uris,
+    Text,
+}
+
+#[derive(Default)]
+struct Partial {
+    copied: Option<String>,
+    uris: Option<String>,
+    image: Option<(Vec<u8>, String)>,
+    text: Option<String>,
+    /// Reads in flight. The answer is delivered when this reaches zero.
+    pending: i32,
+}
+
+/// Fan-in for the parallel clipboard reads: each completion decrements, the last one
+/// answers, and nobody ever answers twice.
+struct Joiner {
+    shared: Rc<RefCell<Partial>>,
+    done: Rc<RefCell<Option<Box<dyn FnOnce(ClipContent)>>>>,
+}
+
+impl Joiner {
+    fn ask(&self, mime: &str, slot: Slot) {
+        let shared = Rc::clone(&self.shared);
+        let me = self.clone_ref();
+        self.shared.borrow_mut().pending += 1;
+        let mime = mime.to_string();
+        CLIP.with(|c| {
+            let clipboard = c.borrow().clone();
+            let Some(clipboard) = clipboard else {
+                shared.borrow_mut().pending -= 1;
+                me.finish();
+                return;
+            };
+            clipboard.read_async(
+                &[mime.as_str()],
+                gtk4::glib::Priority::DEFAULT,
+                gtk4::gio::Cancellable::NONE,
+                move |result| {
+                    let text = result
+                        .ok()
+                        .and_then(|(stream, _mime)| read_to_string(stream).ok());
+                    {
+                        let mut p = shared.borrow_mut();
+                        match slot {
+                            Slot::Copied => p.copied = text,
+                            Slot::Uris => p.uris = text,
+                            Slot::Text => p.text = text,
+                        }
+                        p.pending -= 1;
+                    }
+                    me.finish();
+                },
+            );
+        });
+    }
+
+    fn ask_image(&self, mimes: &[&str]) {
+        let shared = Rc::clone(&self.shared);
+        let me = self.clone_ref();
+        self.shared.borrow_mut().pending += 1;
+        let mimes: Vec<String> = mimes.iter().map(|m| m.to_string()).collect();
+        CLIP.with(|c| {
+            let clipboard = c.borrow().clone();
+            let Some(clipboard) = clipboard else {
+                shared.borrow_mut().pending -= 1;
+                me.finish();
+                return;
+            };
+            let mimes_ref: Vec<&str> = mimes.iter().map(|m| m.as_str()).collect();
+            clipboard.read_async(
+                &mimes_ref,
+                gtk4::glib::Priority::DEFAULT,
+                gtk4::gio::Cancellable::NONE,
+                move |result| {
+                    if let Ok((stream, mime)) = result {
+                        if let Ok(bytes) = read_to_end(stream) {
+                            if !bytes.is_empty() {
+                                shared.borrow_mut().image = Some((bytes, mime.to_string()));
+                            }
+                        }
+                    }
+                    shared.borrow_mut().pending -= 1;
+                    me.finish();
+                },
+            );
+        });
+    }
+
+    /// Hand the answer over if nothing is in flight. Idempotent: the `done` slot is taken
+    /// exactly once, so a late completion is silently ignored.
+    fn finish(&self) {
+        if self.shared.borrow().pending > 0 {
+            return;
+        }
+        self.deliver();
+    }
+
+    /// A clipboard that advertised something but offered nothing readable still has to
+    /// answer, or the paste would hang with a dialog never shown.
+    fn settle_if_nobody(&self) {
+        if self.shared.borrow().pending == 0 {
+            self.deliver();
+        }
+    }
+
+    fn deliver(&self) {
+        let Some(cb) = self.done.borrow_mut().take() else {
+            return;
+        };
+        let p = self.shared.borrow();
+        cb(classify(
+            p.copied.clone(),
+            p.uris.clone(),
+            p.image.clone(),
+            p.text.clone(),
+        ));
+    }
+
+    fn clone_ref(&self) -> Self {
+        Self {
+            shared: Rc::clone(&self.shared),
+            done: Rc::clone(&self.done),
+        }
+    }
+}
+
+fn read_to_string(stream: gtk4::gio::InputStream) -> Result<String> {
+    String::from_utf8(read_to_end(stream)?)
+        .map_err(|e| Error::other(format!("clipboard text is not UTF-8: {e}")))
+}
+
+fn read_to_end(stream: gtk4::gio::InputStream) -> Result<Vec<u8>> {
+    use gtk4::gio::prelude::InputStreamExt;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = stream
+            .read(&mut buf, gtk4::gio::Cancellable::NONE)
+            .map_err(|e| Error::other(format!("clipboard read: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+        if out.len() > 64 << 20 {
+            return Err(Error::other("clipboard offer is over 64 MiB"));
+        }
+    }
+    Ok(out)
+}
+
+thread_local! {
+    /// The clipboard of this display, cached for the read paths. GTK hands out the same
+    /// object every time, and only the UI thread reaches in here.
+    static CLIP: RefCell<Option<gtk4::gdk::Clipboard>> = const { RefCell::new(None) };
+}
+
+/// Remember the display's clipboard so [`read`] can be called from anywhere on the UI
+/// thread without threading a handle through every action.
+pub fn cache_clipboard(clipboard: &gtk4::gdk::Clipboard) {
+    CLIP.with(|c| *c.borrow_mut() = Some(clipboard.clone()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_uri_list_becomes_paths_and_ignores_junk() {
+        let text = "# comment\nfile:///home/me/a%20b.txt\nfile:///home/me/c.txt\r\nhttp://example.org/x\n";
+        let paths = parse_uri_list(text);
+        assert_eq!(
+            paths,
+            vec![PathBuf::from("/home/me/a b.txt"), PathBuf::from("/home/me/c.txt")]
+        );
+    }
+
+    #[test]
+    fn the_cut_flag_is_read_out_of_the_gnome_body() {
+        let (cut, paths) = parse_copied_files("cut:file:///a\nfile:///b\n");
+        assert!(cut);
+        assert_eq!(paths.len(), 2);
+        let (cut, _) = parse_copied_files("copy:file:///a\n");
+        assert!(!cut);
+        let (cut, paths) = parse_copied_files("file:///a\n");
+        assert!(!cut, "a bare URI list under this mime type still counts as a copy");
+        assert_eq!(paths.len(), 1);
+    }
+
+    #[test]
+    fn the_decision_table_prefers_files_then_image_then_text() {
+        let files = Some("cut:file:///a\n".to_string());
+        let image = Some((vec![1, 2, 3], "image/png".to_string()));
+        let text = Some("hello".to_string());
+        assert_eq!(
+            classify(files.clone(), None, image.clone(), text.clone()),
+            ClipContent::Files {
+                paths: vec![PathBuf::from("/a")],
+                cut: true
+            }
+        );
+        assert_eq!(
+            classify(None, None, image.clone(), text.clone()),
+            ClipContent::Image {
+                bytes: vec![1, 2, 3],
+                mime: "image/png".into()
+            }
+        );
+        assert_eq!(classify(None, None, None, text), ClipContent::Text("hello".into()));
+        assert_eq!(classify(None, None, None, None), ClipContent::Nothing);
+        assert_eq!(classify(None, None, Some((vec![], String::new())), None), ClipContent::Nothing);
+    }
+
+    #[test]
+    fn a_lone_url_is_a_link_and_a_sentence_is_text() {
+        assert_eq!(
+            classify(None, None, None, Some("https://example.org".into())),
+            ClipContent::Url("https://example.org".into())
+        );
+        assert_eq!(
+            classify(None, None, None, Some("see https://example.org for details".into())),
+            ClipContent::Text("see https://example.org for details".into())
+        );
+    }
+
+    #[test]
+    fn an_empty_clipboard_is_not_pasteable() {
+        assert!(!ClipState::default().pasteable());
+        assert!(ClipState { text: true, ..Default::default() }.pasteable());
+    }
+
+    #[test]
+    fn file_uris_round_trip_through_the_parser() {
+        let path = Path::new("/tmp/with space & ünicode.txt");
+        let uri = file_uri(path);
+        assert_eq!(uri_to_path(&uri).as_deref(), Some(path));
+    }
+}

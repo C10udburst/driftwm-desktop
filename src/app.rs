@@ -1,0 +1,1250 @@
+//! The application core: the only place that owns widgets, and the only place that
+//! decides anything about them.
+//!
+//! Three streams feed this module and one authority answers: the compositor subscription
+//! (where windows are), inotify (what is on the desktop) and the bus (what someone asked
+//! for). Everything widget-shaped happens on the main thread; the two worker threads push
+//! into [`crate::ui::Bridge`] and never see a widget. Position is never computed from a
+//! guess about the screen — the grid stores canvas points, the compositor turns them into
+//! window positions, and the snapshot tells us what it did (§5.1).
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use gtk4::prelude::*;
+
+use crate::cli::Args;
+use crate::config::menu_spec::{ConfigFile, Root};
+use crate::config::Paths;
+use crate::driftwm::protocol::{OutputInfo, StateInfo, WindowInfo};
+use crate::driftwm::subscriber::{LatestSnapshot, Subscriber};
+use crate::driftwm::Client;
+use crate::error::{Error, Result};
+use crate::fs::{actions, clip, paste, watcher};
+use crate::ipc::service::StatusHandle;
+use crate::ipc::{Command, Service};
+use crate::ui::AppIdGuard;
+use crate::menu::{self, builtin::Builtin, render, ActionKind, MenuEntry, MenuKind, Visibility};
+use crate::model::grid::{Grid, Point, Size};
+use crate::model::item::DesktopItem;
+use crate::model::position::PositionStore;
+use crate::model::size::IconSize;
+use crate::model::store;
+use crate::ui::{self, dialogs, i18n::I18n, icon_window::IconWindow, menus, Bridge, UiInbound};
+
+/// The title of the 1×1 surface a canvas menu anchors to; the core resolves its driftwm
+/// window id from the snapshot by this string.
+pub const MENU_ANCHOR_TITLE: &str = "driftwm-desktop-menu-anchor";
+
+/// How far a reported position may sit from the one we asked for before it counts as the
+/// user having moved the window, rather than the compositor still settling.
+const TOLERANCE: i32 = 4;
+
+thread_local! {
+    /// Widgets hold callbacks that reach the core through this weak handle: a click that
+    /// arrives during teardown is a no-op, not a use-after-free.
+    static CORE: RefCell<Option<Weak<RefCell<Core>>>> = const { RefCell::new(None) };
+}
+
+fn core_weak() -> Weak<RefCell<Core>> {
+    CORE.with(|c| c.borrow().clone().unwrap_or_default())
+}
+
+/// Run `f` if the core is still alive and not already borrowed. A menu action re-enters
+/// here (it queues more work through the bridge), so a double borrow would panic.
+fn with_core<F>(weak: &Weak<RefCell<Core>>, f: F)
+where
+    F: for<'a> FnOnce(&'a mut Core),
+{
+    let Some(rc) = weak.upgrade() else { return };
+    let cell: &RefCell<Core> = &rc;
+    let Ok(mut guard) = cell.try_borrow_mut() else {
+        // Re-entrant: a menu action that queued work through the bridge is already
+        // running, so this event is a no-op rather than a panic.
+        return;
+    };
+    f(&mut guard);
+}
+
+pub struct Core {
+    paths: Paths,
+    cfg: ConfigFile,
+    i18n: I18n,
+    bridge: Bridge,
+    status: StatusHandle,
+    stop: Arc<AtomicBool>,
+
+    items: BTreeMap<String, DesktopItem>,
+    positions: PositionStore,
+    grid: Grid,
+
+    windows: Vec<Rc<IconWindow>>,
+    /// Item name → the compositor's window id, relearned from every snapshot. Ids are
+    /// never durable, so this map is rebuilt rather than saved (§8).
+    win_ids: HashMap<String, u64>,
+    anchor_id: Option<u64>,
+    /// The last point we asked the compositor for, per window id. A reported position
+    /// that differs from this is the user's drag, and gets remembered.
+    asked: HashMap<u64, Point>,
+    /// Size we last asked for, so a resize is not re-sent every snapshot.
+    asked_size: HashMap<u64, Size>,
+    /// Where the compositor last said each of our windows is, in canvas units.
+    reported: HashMap<u64, Point>,
+
+    client: Option<Client>,
+    snapshot: Arc<LatestSnapshot>,
+    camera: (f64, f64),
+    zoom: f64,
+    outputs: Vec<OutputInfo>,
+
+    latches: actions::Latches,
+    hidden: bool,
+    menus: menus::OpenMenus,
+    anchor: gtk4::Window,
+    /// The rendered models stay alive while their surface is open.
+    _rendered: Vec<render::Rendered>,
+    /// Where an item was before it went to trash, so a restore from trash can put it back
+    /// in the same cell (§3.4).
+    scratch: HashMap<String, Point>,
+    /// The loop `quit` stops; `gtk_main` does not exist in GTK 4.
+    main_loop: gtk4::glib::MainLoop,
+    _subscriber: Option<Subscriber>,
+    _watcher: watcher::WatcherHandle,
+    _service: Service,
+}
+
+impl Core {
+    fn new(
+        main_loop: gtk4::glib::MainLoop,
+        paths: Paths,
+        cfg: ConfigFile,
+        lang: Option<&str>,
+        bridge: Bridge,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Rc<RefCell<Core>>> {
+        std::fs::create_dir_all(&paths.desktop_dir)
+            .map_err(|e| Error::io("create the desktop directory", e))?;
+
+        let mut i18n = I18n::load(None);
+        let setting = lang.unwrap_or(&cfg.desktop.lang);
+        i18n.set_lang(&crate::ui::i18n::detect(setting));
+
+        let items = store::index(&store::scan(&paths.desktop_dir, cfg.desktop.show_hidden, &i18n.lang()));
+        let positions = PositionStore::load(&paths.state);
+        let grid = Grid::new(cfg.grid.columns, cfg.grid.spacing, cfg.grid.origin);
+
+        let client = match Client::from_env() {
+            Ok(c) if c.exists() => Some(c),
+            Ok(c) => {
+                tracing::warn!("no compositor at {}; icons will not be placed", c.socket_path().display());
+                None
+            }
+            Err(e) => {
+                tracing::warn!("{e}");
+                None
+            }
+        };
+
+        // The subscriber owns its thread; the wake closure runs there and is the only way
+        // a compositor event reaches the UI loop.
+        // The subscriber owns its thread and hands the newest snapshot to the UI loop.
+        // The slot is how the wake closure reaches the snapshot store that `start` returns:
+        // the closure runs only after the assignment below, on the subscriber's first event.
+        let slot: Arc<std::sync::Mutex<Option<Arc<LatestSnapshot>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let (snapshot, _subscriber) = match client.clone() {
+            Some(client) => {
+                let bridge = bridge.clone();
+                let for_wake = Arc::clone(&slot);
+                let (snap, sub) = Subscriber::start(client, move || {
+                    let guard = for_wake.lock().unwrap();
+                    if let Some(latest) = guard.as_ref() {
+                        if let Some(state) = latest.take() {
+                            bridge.try_send_lossy(UiInbound::Snapshot(Box::new(state)));
+                        }
+                    }
+                });
+                *slot.lock().unwrap() = Some(snap.clone());
+                (snap, Some(sub))
+            }
+            None => (Arc::new(LatestSnapshot::default()), None),
+        };
+
+        let (service, status) = crate::ipc::service::start(bridge.clone(), Arc::clone(&stop))?;
+        let _watcher = watcher::spawn(&paths.desktop_dir, Some(&paths.config), bridge.clone())?;
+
+        // The anchor surface exists once, is invisible, and is what canvas menus hang from.
+        let anchor = AppIdGuard::with(crate::ui::AppId::Menu.id(), menus::make_anchor);
+
+        let core = Rc::new(RefCell::new(Core {
+            paths,
+            cfg,
+            i18n,
+            bridge,
+            status,
+            stop,
+            items,
+            positions,
+            grid,
+            windows: Vec::new(),
+            win_ids: HashMap::new(),
+            anchor_id: None,
+            asked: HashMap::new(),
+            asked_size: HashMap::new(),
+            reported: HashMap::new(),
+            client,
+            snapshot,
+            camera: (0.0, 0.0),
+            zoom: 1.0,
+            outputs: Vec::new(),
+            latches: actions::Latches::default(),
+            hidden: false,
+            menus: menus::OpenMenus::default(),
+            anchor,
+            _rendered: Vec::new(),
+            scratch: HashMap::new(),
+            main_loop,
+            _subscriber,
+            _watcher,
+            _service: service,
+        }));
+        CORE.with(|c| *c.borrow_mut() = Some(Rc::downgrade(&core)));
+        {
+            let mut core = core.borrow_mut();
+            core.sync_windows();
+            core.update_status();
+        }
+        // A snapshot may already have arrived while we were building the windows.
+        if let Some(state) = core.borrow().snapshot.take() {
+            core.borrow_mut().on_snapshot(state);
+        }
+        Ok(core)
+    }
+
+    // ------------------------------------------------------------------ windows
+
+    fn view_for(&self, item: &DesktopItem) -> ui::icon_window::ItemView {
+        ui::icon_window::ItemView {
+            label: item.label().to_string(),
+            icon: self.resolve_icon(item),
+            size: self.positions.icon_size(&item.name),
+            hovered: false,
+            drag_threshold_px: self.cfg.desktop.drag_threshold_px,
+        }
+    }
+
+    /// Walk the item's candidate chain until the theme resolves one (D8), falling back to
+    /// an absolute path when a candidate is one.
+    fn resolve_icon(&self, item: &DesktopItem) -> Option<String> {
+        if item.icon_candidates.iter().any(|c| c.contains('/')) {
+            return item
+                .icon_candidates
+                .iter()
+                .find(|c| c.contains('/'))
+                .cloned();
+        }
+        let display = gtk4::gdk::Display::default()?;
+        let theme = gtk4::IconTheme::for_display(&display);
+        item.icon_candidates
+            .iter()
+            .find(|name| theme.has_icon(name))
+            .cloned()
+            .or_else(|| item.icon_candidates.first().cloned())
+    }
+
+    fn window_for(&self, name: &str) -> Option<Rc<IconWindow>> {
+        self.windows.iter().find(|w| w.name() == name).cloned()
+    }
+
+    /// Create what appeared, destroy what vanished, update what changed. Nothing is ever
+    /// reordered: a window's identity is its file name (§3.3).
+    fn sync_windows(&mut self) {
+        let have: HashSet<String> = self.windows.iter().map(|w| w.name().to_string()).collect();
+        for (name, item) in &self.items {
+            if have.contains(name) {
+                let window = self.window_for(name).expect("just listed");
+                window.update(&self.view_for(item));
+                continue;
+            }
+            let weak = core_weak();
+            let on_event = Rc::new(move |ev| with_core(&weak, move |core| core.on_widget_event(ev)));
+            let window = Rc::new(IconWindow::new(item, &self.view_for(item), on_event));
+            // The window title is the join key between our item and the compositor's
+            // `WindowInfo`, so it is the file name and nothing prettier.
+            window.set_title(name);
+            window.show();
+            self.windows.push(Rc::clone(&window));
+        }
+        let gone: Vec<String> = self
+            .windows
+            .iter()
+            .map(|w| w.name().to_string())
+            .filter(|n| !self.items.contains_key(n))
+            .collect();
+        for name in gone {
+            if let Some(window) = self.window_for(&name) {
+                self.win_ids.remove(&name);
+                self.windows.retain(|w| w.name() != name);
+                window.destroy();
+            }
+            self.positions.forget(&name);
+        }
+    }
+
+    fn on_widget_event(&mut self, ev: ui::icon_window::WidgetEvent) {
+        use ui::icon_window::WidgetEvent as Ev;
+        match ev {
+            Ev::Activated { name, double } => self.activate(&name, double),
+            Ev::ContextMenu { name, screen } => {
+                self.open_menu(Root::Icon, Some(name), Some([screen.0 as f64, screen.1 as f64]))
+            }
+            Ev::DragBegin { name } => {
+                if let Some(window) = self.window_for(&name) {
+                    window.begin_move();
+                }
+            }
+            Ev::DragExport { name } => {
+                if let Some(item) = self.items.get(&name) {
+                    self.clipboard_offer(&[item.path.clone()], false);
+                }
+            }
+            Ev::Hover { name, hovered } => {
+                if let Some(window) = self.window_for(&name) {
+                    window.set_hovered(hovered);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ compositor
+
+    fn on_snapshot(&mut self, state: StateInfo) {
+        self.camera = state.camera;
+        self.zoom = state.zoom.max(0.01);
+        self.outputs = state.outputs.clone();
+        self.win_ids.clear();
+
+        let pid = std::process::id();
+        let ours = Client::our_windows(&state, ui::AppId::Icon.id(), pid);
+        self.reported = ours.iter().map(|w| (w.id, (w.position[0], w.position[1]))).collect();
+        for w in &ours {
+            // The title is the item name; an unknown title is a window we no longer have
+            // an item for, and the compositor will close it when it is destroyed.
+            if self.items.contains_key(&w.title) {
+                self.win_ids.insert(w.title.clone(), w.id);
+            }
+        }
+        self.anchor_id = ours.iter().find(|w| w.title == MENU_ANCHOR_TITLE).map(|w| w.id);
+
+        for w in &ours {
+            if w.title == MENU_ANCHOR_TITLE {
+                continue;
+            }
+            self.reconcile(w);
+        }
+        self.place_all();
+        self.update_status();
+    }
+
+    /// Decide whether a reported position is ours (the compositor settling a request) or
+    /// the user's (a drag, which we remember).
+    fn reconcile(&mut self, w: &WindowInfo) {
+        let Some(point) = self.asked.get(&w.id).copied() else {
+            // Nothing pending: any drift from what we stored is the user's gesture.
+            let reported = (w.position[0], w.position[1]);
+            if self.positions.position(&w.title).map(|p| (p.0 - reported.0).abs() > TOLERANCE || (p.1 - reported.1).abs() > TOLERANCE).unwrap_or(true) {
+                self.positions
+                    .set_position(&w.title, reported, Some((w.size[0], w.size[1])));
+                self.save_positions();
+            }
+            return;
+        };
+        if (w.position[0] - point.0).abs() <= TOLERANCE && (w.position[1] - point.1).abs() <= TOLERANCE {
+            // Where we asked for it: stop nudging.
+            self.asked.remove(&w.id);
+        }
+    }
+
+    /// Push every item onto the canvas: a remembered cell if we have one, otherwise the
+    /// first free slot next to the ones already taken (§5.3).
+    fn place_all(&mut self) {
+        let Some(client) = self.client.clone() else { return };
+        let mut taken: HashSet<Point> = HashSet::new();
+        let mut jobs: Vec<(String, u64, Point, Size)> = Vec::new();
+
+        for window in self.windows.clone() {
+            let name = window.name().to_string();
+            let Some(id) = self.win_ids.get(&name).copied() else {
+                continue;
+            };
+            let size = window.measure();
+            let centre = match self.positions.position(&name) {
+                Some(p) => p,
+                None => {
+                    let slot = self.grid.first_free_slot(self.camera, &taken);
+                    self.grid.slot_centre(self.camera, slot)
+                }
+            };
+            taken.insert(centre);
+            jobs.push((name, id, centre, size));
+        }
+
+        for (name, id, centre, size) in jobs {
+            if self.asked.get(&id).map(|p| *p != centre).unwrap_or(false) {
+                // A drag may be in progress; asking again mid-gesture fights the grab.
+                continue;
+            }
+            if self.positions.position(&name).is_none() {
+                self.positions.set_position(&name, centre, Some(size));
+            }
+            if self.asked_size.get(&id).map(|s| *s != size).unwrap_or(true) {
+                let old = self.positions.size_of_window(&name).unwrap_or(size);
+                // A size change moves the centre if the top edge is to stay put (§6).
+                let anchored = Grid::reanchor(centre, old, size);
+                let _ = client.resize(id, size.0, size.1);
+                let _ = client.move_to(id, anchored.0, anchored.1);
+                self.asked_size.insert(id, size);
+                self.asked.insert(id, anchored);
+                if anchored != centre {
+                    self.positions.set_position(&name, anchored, Some(size));
+                }
+            } else if self
+                .reported
+                .get(&id)
+                .map(|p| (p.0 - centre.0).abs() > TOLERANCE || (p.1 - centre.1).abs() > TOLERANCE)
+                .unwrap_or(true)
+            {
+                let _ = client.move_to(id, centre.0, centre.1);
+                self.asked.insert(id, centre);
+            }
+        }
+        self.save_positions();
+    }
+
+    fn save_positions(&self) {
+        if let Err(e) = self.positions.save(&self.paths.state) {
+            tracing::error!("{e}");
+        }
+    }
+
+    // ------------------------------------------------------------------ commands
+
+    fn on_command(&mut self, cmd: Command) {
+        match cmd {
+            Command::Toggle => self.set_visible(self.hidden),
+            Command::Show => self.set_visible(true),
+            Command::Hide => self.set_visible(false),
+            Command::Quit => self.quit(),
+            Command::Refresh => {
+                self.rescan();
+            }
+            Command::Rearrange => self.rearrange(),
+            Command::ResetGrid => {
+                for name in self.items.keys() {
+                    self.positions.forget(name);
+                }
+                self.save_positions();
+                self.rearrange();
+            }
+            Command::Restore { name } => {
+                self.positions.forget(&name);
+                self.save_positions();
+                self.place_all();
+            }
+            Command::Menu { root, name, screen } => {
+                let root = match root {
+                    crate::ipc::MenuRoot::Desktop => Root::Desktop,
+                    crate::ipc::MenuRoot::Icon => Root::Icon,
+                };
+                self.open_menu(root, name, screen);
+            }
+            Command::Paste => self.paste(),
+            Command::Copy { names, cut } => {
+                let paths: Vec<PathBuf> =
+                    names.iter().filter_map(|n| self.items.get(n)).map(|i| i.path.clone()).collect();
+                self.clipboard_offer(&paths, cut);
+            }
+            Command::IconSize { name, size } => self.icon_size_command(name.as_deref(), size.as_deref()),
+            Command::Launch { name, action } => self.launch(&name, action.as_deref()),
+            Command::MoveTo { name, at } => {
+                if self.items.contains_key(&name) {
+                    self.positions.set_position(&name, (at[0], at[1]), None);
+                    self.asked.remove(&self.win_ids.get(&name).copied().unwrap_or(0));
+                    self.save_positions();
+                    self.place_all();
+                } else {
+                    tracing::warn!("no item {name} on {}", self.paths.desktop_dir.display());
+                }
+            }
+            Command::ConfigCheck => {
+                let problems = self.cfg.validate();
+                if problems.is_empty() {
+                    tracing::info!("{} is valid", self.paths.config.display());
+                }
+                for p in problems {
+                    tracing::warn!("{p}");
+                }
+            }
+        }
+    }
+
+    fn icon_size_command(&mut self, name: Option<&str>, size: Option<&str>) {
+        let preset = match size.map(IconSize::parse) {
+            Some(None) => {
+                tracing::warn!("no such icon size; try sm, md, lg or xl");
+                return;
+            }
+            Some(Some(size)) => size,
+            None => {
+                tracing::info!("icon size is {}", self.cfg.desktop.icon_size.id());
+                return;
+            }
+        };
+        match name {
+            None => {
+                self.cfg.desktop.icon_size = preset;
+                for item in self.items.keys() {
+                    self.positions.set_icon_size(item, preset);
+                }
+            }
+            Some(name) => self.positions.set_icon_size(name, preset),
+        }
+        self.save_positions();
+        // The window keeps its top edge: the centre shifts by half the height difference.
+        for window in self.windows.clone() {
+            let name = window.name().to_string();
+            if matches!(name.as_str(), n if name != n) {
+                continue;
+            }
+            if let Some(item) = self.items.get(&name) {
+                window.update(&self.view_for(item));
+            }
+        }
+        self.place_all();
+    }
+
+    fn set_visible(&mut self, visible: bool) {
+        self.hidden = !visible;
+        for window in self.windows.clone() {
+            if visible {
+                window.show();
+            } else {
+                window.window().set_visible(false);
+            }
+        }
+        tracing::info!("icons {}", if visible { "shown" } else { "hidden" });
+        self.update_status();
+    }
+
+    fn quit(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.save_positions();
+        self.main_loop.quit();
+    }
+
+    // ------------------------------------------------------------------ item actions
+
+    fn activate(&mut self, name: &str, _double: bool) {
+        let Some(item) = self.items.get(name).cloned() else { return };
+        let debounce = std::time::Duration::from_millis(self.cfg.desktop.launch_debounce_ms.max(1));
+        match actions::launch(&item, &mut self.latches, debounce) {
+            Ok(true) => {
+                self.positions.record_launch(&launch_key(&item));
+                self.positions.mark_saved_now();
+                self.save_positions();
+            }
+            Ok(false) => {}
+            Err(e) => self.error(&e.to_string()),
+        }
+    }
+
+    fn launch(&mut self, name: &str, action: Option<&str>) {
+        let Some(item) = self.items.get(name).cloned() else {
+            tracing::warn!("no item {name}");
+            return;
+        };
+        let debounce = std::time::Duration::from_millis(self.cfg.desktop.launch_debounce_ms.max(1));
+        let outcome = match action {
+            Some(action) => actions::launch_action(&item, action, &mut self.latches, debounce),
+            None => actions::launch(&item, &mut self.latches, debounce),
+        };
+        if let Err(e) = outcome {
+            self.error(&e.to_string());
+        }
+    }
+
+    fn rescan(&mut self) {
+        let items = store::index(&store::scan(&self.paths.desktop_dir, self.cfg.desktop.show_hidden, &self.i18n.lang()));
+        self.items = items;
+        self.sync_windows();
+        self.place_all();
+        self.update_status();
+    }
+
+    /// Lay every item on the grid from the camera centre out, in the order the desktop
+    /// lists them. Only the positions change; nothing here reorders a window (§5.3).
+    fn rearrange(&mut self) {
+        let mut names: Vec<&String> = self.items.keys().collect();
+        names.sort_by(|a, b| {
+            let ia = &self.items[*a];
+            let ib = &self.items[*b];
+            (ia.kind == crate::model::item::ItemKind::Directory).cmp(
+                &(ib.kind == crate::model::item::ItemKind::Directory),
+            )
+        });
+        // The grid is camera-anchored, so a rearrange follows the view rather than resetting
+        // it: the top-left slot stays where the first icon already is.
+        let first = self
+            .windows
+            .iter()
+            .filter_map(|w| self.positions.position(w.name()))
+            .min_by_key(|p| (-p.1, p.0))
+            .unwrap_or_else(|| self.grid.slot_centre(self.camera, 0));
+        for (index, name) in names.iter().enumerate() {
+            let col = (index % self.grid.columns) as i32;
+            let row = (index / self.grid.columns) as i32;
+            let point = (
+                first.0 + col * self.grid.spacing[0],
+                first.1 - row * self.grid.spacing[1],
+            );
+            self.positions.set_position(name.as_str(), point, None);
+        }
+        self.asked.clear();
+        self.save_positions();
+        self.place_all();
+    }
+
+    // ------------------------------------------------------------------ clipboard
+
+    fn clipboard_offer(&mut self, paths: &[PathBuf], cut: bool) {
+        let Some(display) = gtk4::gdk::Display::default() else { return };
+        let clipboard = gtk4::gdk::Display::clipboard(&display);
+        if let Err(e) = clip::offer(&clipboard, paths, cut) {
+            tracing::warn!("{e}");
+        }
+    }
+
+    fn paste(&mut self) {
+        let Some(display) = gtk4::gdk::Display::default() else { return };
+        let clipboard = gtk4::gdk::Display::clipboard(&display);
+        if !clip::ClipState::of(&clipboard).pasteable() {
+            tracing::debug!("the clipboard holds nothing the desktop can take");
+            return;
+        }
+        let weak = core_weak();
+        clip::read(&clipboard, move |content| {
+            with_core(&weak, move |core| core.on_clip(content));
+        });
+    }
+
+    fn on_clip(&mut self, content: clip::ClipContent) {
+        let desktop = self.paths.desktop_dir.clone();
+        let exists = |p: &Path| p.exists();
+        match content {
+            clip::ClipContent::Nothing => {}
+            clip::ClipContent::Files { paths, cut } => {
+                let plan = paste::plan_files(&paths, cut, &desktop, &exists);
+                self.run_plan(plan);
+            }
+            clip::ClipContent::Image { bytes, mime } => {
+                let suggestion = paste::suggestion(&clip::ClipContent::Image { bytes: vec![], mime: mime.clone() }, &self.i18n)
+                    .unwrap_or_else(|| "Image.png".into());
+                let weak = core_weak();
+                dialogs::ask_text(
+                    &self.i18n.tr("paste", &[]),
+                    &self.i18n.tr("paste_image_prompt", &[]),
+                    &suggestion,
+                    &self.i18n,
+                    move |name| {
+                        if let Some(name) = name {
+                            with_core(&weak, move |core| {
+                                let plan = paste::plan_bytes(bytes.clone(), &mime, &core.paths.desktop_dir, &name, &|p| p.exists());
+                                core.run_plan(plan);
+                            });
+                        }
+                    },
+                );
+            }
+            clip::ClipContent::Text(text) => {
+                let suggestion = self.i18n.tr("text_suggestion", &[]);
+                let weak = core_weak();
+                dialogs::ask_text(
+                    &self.i18n.tr("paste", &[]),
+                    &self.i18n.tr("paste_text_prompt", &[]),
+                    &suggestion,
+                    &self.i18n,
+                    move |name| {
+                        if let Some(name) = name {
+                            with_core(&weak, move |core| {
+                                let plan = paste::plan_text(text.clone(), &core.paths.desktop_dir, &name, &|p| p.exists());
+                                core.run_plan(plan);
+                            });
+                        }
+                    },
+                );
+            }
+            clip::ClipContent::Url(url) => {
+                let plan = paste::plan_url(url, &desktop, "", &exists);
+                self.run_plan(plan);
+            }
+        }
+    }
+
+    fn run_plan(&mut self, plan: paste::Plan) {
+        for (path, reason) in &plan.refused {
+            self.error(&format!("{}: {reason}", path.display()));
+        }
+        if plan.is_empty() {
+            return;
+        }
+        let (written, errors) = paste::execute(&plan);
+        for e in errors {
+            self.error(&e.to_string());
+        }
+        self.rescan();
+        // A new file lands in the free slot nearest the ones already placed, which is
+        // where a paste from a file manager would have put it.
+        for path in written {
+            if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                if self.positions.position(&name).is_none() {
+                    let taken: HashSet<Point> = self.items.keys().filter_map(|n| self.positions.position(n)).collect();
+                    let slot = self.grid.first_free_slot(self.camera, &taken);
+                    self.positions.set_position(&name, self.grid.slot_centre(self.camera, slot), None);
+                }
+            }
+        }
+        self.save_positions();
+        self.place_all();
+    }
+
+    // ------------------------------------------------------------------ menus
+
+    fn open_menu(&mut self, root: Root, name: Option<String>, screen: Option<[f64; 2]>) {
+        self.menus.close_all();
+        let item = name.as_ref().and_then(|n| self.items.get(n));
+        let is_dir = item.map(|i| i.kind == crate::model::item::ItemKind::Directory).unwrap_or(false);
+        let visibility = match item {
+            Some(_) => Visibility::for_item(is_dir),
+            None => Visibility::default(),
+        };
+        let clip_ready = gtk4::gdk::Display::default()
+            .map(|d| clip::ClipState::of(&gtk4::gdk::Display::clipboard(&d)).pasteable())
+            .unwrap_or(false);
+        let visibility = Visibility {
+            clip: clip_ready,
+            ..visibility
+        };
+        let launches = |key: &str| self.positions.launch_count(key);
+        let ctx = menu::BuildContext {
+            spec: &self.cfg,
+            i18n: &self.i18n,
+            visibility,
+            item,
+            current_size: self.cfg.desktop.icon_size,
+            client: self.client.as_ref(),
+            launches: &launches,
+            desktop_dir: &self.paths.desktop_dir,
+        };
+        let (entries, problems) = menu::build(root, &ctx);
+        for p in problems {
+            // One bad row costs one row: the menu still opens with everything else (§9.1).
+            tracing::warn!("{}: {}", p.path, p.message);
+        }
+        if entries.is_empty() {
+            tracing::debug!("{} holds nothing to show", root.key());
+            return;
+        }
+        let weak = core_weak();
+        let target = name.clone();
+        let rendered = render::render(&entries, move |entry| {
+            let target = target.clone();
+            with_core(&weak, move |core| core.run_entry(entry, target));
+        });
+        if rendered.is_empty() {
+            return;
+        }
+        let model = rendered.menu.upcast_ref::<gtk4::gio::MenuModel>();
+        let surface = if self.cfg.menu.show_icons {
+            menus::popup_popover(&self.anchor, model, &rendered.actions)
+        } else {
+            menus::popup_free(model, &rendered.actions)
+        };
+        // The model and the action group must outlive this call; GTK holds the widgets, we
+        // hold the `Rendered` that owns them.
+        self._rendered.retain(|r| !r.is_empty());
+        self._rendered.push(rendered);
+        self.menus.push(surface);
+        let _ = screen; // the anchor is placed by the compositor, not by us
+    }
+
+    /// Everything a `%`-code can resolve to, from the snapshot the UI already holds — no
+    /// extra round trip while a menu is open (§6.5).
+    fn placeholders(&self, name: Option<&str>) -> menu::exec::Placeholders {
+        let item = name.and_then(|n| self.items.get(n));
+        let path = item.map(|i| i.path.to_string_lossy().into_owned());
+        let centre = item.and_then(|i| self.positions.position(&i.name));
+        menu::exec::Placeholders {
+            path: path.clone(),
+            file: item.map(|i| i.name.clone()),
+            name: item.map(|i| i.display_name.clone()),
+            dir: item
+                .and_then(|i| i.path.parent())
+                .map(|p| p.to_string_lossy().into_owned()),
+            desktop: self.paths.desktop_dir.to_string_lossy().into_owned(),
+            canvas: centre.map(|p| (p.0 as f64, p.1 as f64)),
+            screen: None,
+            output: self
+                .outputs
+                .iter()
+                .find(|o| o.active)
+                .map(|o| o.name.clone()),
+            zoom: Some(self.zoom),
+            uri: None,
+        }
+    }
+
+    /// The output the camera is on, which is the one a `%output` names.
+    fn active_output(&self) -> Option<&OutputInfo> {
+        self.outputs.iter().find(|o| o.active).or_else(|| self.outputs.first())
+    }
+
+    fn run_entry(&mut self, entry: MenuEntry, target: Option<String>) {
+        let kind = match entry.kind {
+            MenuKind::Leaf(kind) => kind,
+            MenuKind::Separator | MenuKind::Header => return,
+            MenuKind::Submenu(_) => {
+                // GTK opens a submenu itself; an `exec` on a submenu row is the config's
+                // way of running a command instead of opening, which render has already
+                // wired as a leaf.
+                return;
+            }
+        };
+        match kind {
+            ActionKind::Builtin(builtin) => self.run_builtin(builtin, target),
+            ActionKind::Command(spec) => {
+                let ph = self.placeholders(target.as_deref());
+                if let Err(e) = menu::exec::spawn(&spec, &ph) {
+                    tracing::warn!("{}: {e}", spec.describe());
+                }
+            }
+            ActionKind::LaunchApp { id } => match actions::app_by_id(&id) {
+                Some(app) => {
+                    if let Err(e) = app.launch_uris(&[], None::<&gtk4::gio::AppLaunchContext>) {
+                        self.error(&format!("{id}: {e}"));
+                    } else {
+                        self.positions.record_launch(&id);
+                        self.save_positions();
+                    }
+                }
+                None => self.error(&format!("{id} is not installed")),
+            },
+            ActionKind::OpenWith { id } => {
+                let Some(path) = target.and_then(|n| self.items.get(&n)).map(|i| i.path.clone()) else {
+                    return;
+                };
+                if let Err(e) = actions::open_with_app(&path, &id) {
+                    self.error(&e.to_string());
+                }
+            }
+            ActionKind::GoToBookmark { name } => {
+                if let Some(client) = &self.client {
+                    if let Err(e) = client.action(&format!("goto-bookmark {name}")) {
+                        tracing::warn!("bookmark {name}: {e}");
+                    }
+                }
+            }
+            ActionKind::OpenPath { path } => {
+                if let Err(e) = actions::open_path(&path) {
+                    self.error(&e.to_string());
+                }
+            }
+        }
+    }
+
+    /// The closed vocabulary of built-ins. Anything the config can express is handled in
+    /// `run_entry`; this is the code behind the ids that need live state (§6.3).
+    fn run_builtin(&mut self, builtin: Builtin, target: Option<String>) {
+        let item = target.as_ref().and_then(|n| self.items.get(n)).cloned();
+        let path = || item.clone().map(|i| i.path.clone()).unwrap_or_default();
+        match builtin {
+            Builtin::NewFolder => match actions::new_folder(&self.paths.desktop_dir) {
+                Ok(p) => self.after_create(&p),
+                Err(e) => self.error(&e.to_string()),
+            },
+            Builtin::NewFile => match actions::new_file(&self.paths.desktop_dir) {
+                Ok(p) => self.after_create(&p),
+                Err(e) => self.error(&e.to_string()),
+            },
+            Builtin::NewLauncher => self.error(&"New Launcher needs a command line: `driftwm-desktop launch <name>` writes one from a .desktop file"),
+            Builtin::Paste => self.paste(),
+            Builtin::Refresh => self.rescan(),
+            Builtin::RearrangeIcons | Builtin::SortByName => self.rearrange(),
+            Builtin::ResetGrid => self.on_command(Command::ResetGrid),
+            Builtin::RestorePositions => {
+                self.scratch.clear();
+                self.save_positions();
+                self.place_all();
+            }
+            Builtin::ToggleIcons | Builtin::ToggleHidden => self.set_visible(self.hidden),
+            Builtin::ShowAll => {
+                for name in self.items.keys() {
+                    self.positions.set_hidden(name, false);
+                }
+                self.save_positions();
+                self.rescan();
+            }
+            Builtin::ReloadConfig => match ConfigFile::load(&self.paths.config) {
+                Ok((cfg, _)) => {
+                    let keep_hidden = self.hidden;
+                    self.cfg = cfg;
+                    self.i18n.set_lang(&crate::ui::i18n::detect(&self.cfg.desktop.lang));
+                    self.grid = Grid::new(self.cfg.grid.columns, self.cfg.grid.spacing, self.cfg.grid.origin);
+                    self.hidden = keep_hidden;
+                    self.sync_windows();
+                    self.place_all();
+                    tracing::info!("reloaded {}", self.paths.config.display());
+                }
+                Err(e) => self.error(&e.to_string()),
+            },
+            Builtin::IconSizeSm | Builtin::IconSizeMd | Builtin::IconSizeLg | Builtin::IconSizeXl => {
+                let size = match builtin {
+                    Builtin::IconSizeSm => IconSize::Sm,
+                    Builtin::IconSizeMd => IconSize::Md,
+                    Builtin::IconSizeLg => IconSize::Lg,
+                    _ => IconSize::Xl,
+                };
+                match target {
+                    Some(name) => self.icon_size_command(Some(&name), Some(size.id())),
+                    None => self.icon_size_command(None, Some(size.id())),
+                }
+            }
+            Builtin::IconSizeAllSm
+            | Builtin::IconSizeAllMd
+            | Builtin::IconSizeAllLg
+            | Builtin::IconSizeAllXl => {
+                let size = match builtin {
+                    Builtin::IconSizeAllSm => IconSize::Sm,
+                    Builtin::IconSizeAllMd => IconSize::Md,
+                    Builtin::IconSizeAllLg => IconSize::Lg,
+                    _ => IconSize::Xl,
+                };
+                self.cfg.desktop.icon_size = size;
+                self.icon_size_command(None, Some(size.id()));
+            }
+            Builtin::Launch | Builtin::Open => {
+                if let Some(name) = target {
+                    self.activate(&name, true);
+                }
+            }
+            Builtin::OpenWith => {
+                let Some(name) = target else { return };
+                let Some(item) = item else { return };
+                let weak = core_weak();
+                let choices = open_with_choices(&item);
+                if choices.is_empty() {
+                    // Nothing in GIO's database takes this type. The built-in chooser is
+                    // the fallback (§12), and with no applications at all there is nothing
+                    // to choose: say so instead of opening an empty dialog.
+                    self.error(&self.i18n.tr("no_applications", &[]));
+                    return;
+                }
+                dialogs::choose_app(
+                    &self.i18n.tr("open_with", &[]),
+                    choices,
+                    &self.i18n,
+                    move |id| {
+                        if let Some(id) = id {
+                            with_core(&weak, move |core| {
+                                if let Some(item) = core.items.get(&name) {
+                                    let path = item.path.clone();
+                                    if let Err(e) = actions::open_with_app(&path, &id) {
+                                        core.error(&e.to_string());
+                                    }
+                                }
+                            });
+                        }
+                    },
+                );
+            }
+            Builtin::OpenInFiles | Builtin::Reveal => {
+                if let Err(e) = actions::reveal(&path()) {
+                    self.error(&e.to_string());
+                }
+            }
+            Builtin::OpenTerminalHere => {
+                let dir = if path().is_dir() { path() } else { path().parent().map(Path::to_path_buf).unwrap_or_default() };
+                if let Err(e) = actions::open_terminal(&dir, &self.cfg.desktop.terminal) {
+                    self.error(&e.to_string());
+                }
+            }
+            Builtin::Copy => self.clipboard_offer(&[path()], false),
+            Builtin::Cut => self.clipboard_offer(&[path()], true),
+            Builtin::Rename => {
+                let Some(name) = target else { return };
+                let weak = core_weak();
+                let named = name.clone();
+                dialogs::ask_text(
+                    &self.i18n.tr("rename", &[]),
+                    &self.i18n.tr("rename_prompt", &[]),
+                    &name,
+                    &self.i18n,
+                    move |typed| {
+                        if let Some(typed) = typed {
+                            let current = named.clone();
+                            with_core(&weak, move |core| core.rename(&current, &typed));
+                        }
+                    },
+                );
+            }
+            Builtin::Trash => {
+                let Some(name) = target else { return };
+                if let Some(centre) = self.positions.position(&name) {
+                    self.scratch.insert(name.clone(), centre);
+                }
+                let item_path = path();
+                match actions::trash(&item_path) {
+                    Ok(()) => self.rescan(),
+                    Err(e) => self.error(&e.to_string()),
+                }
+            }
+            Builtin::DeletePermanently => {
+                let Some(name) = target else { return };
+                let item_path = path();
+                let weak = core_weak();
+                dialogs::confirm(
+                    &self.i18n.tr("delete", &[]),
+                    &self.i18n.tr("delete_prompt", &[("name", name.as_str())]),
+                    &self.i18n,
+                    move |yes| {
+                        if yes {
+                            with_core(&weak, move |core| {
+                                if let Err(e) = actions::delete_permanently(&item_path) {
+                                    core.error(&e.to_string());
+                                } else {
+                                    core.positions.forget(&name);
+                                    core.save_positions();
+                                    core.rescan();
+                                }
+                            });
+                        }
+                    },
+                );
+            }
+            Builtin::Properties => {
+                if let Err(e) = actions::properties(&path()) {
+                    self.error(&e.to_string());
+                }
+            }
+            Builtin::ReloadWindow => {
+                if let Some(name) = target {
+                    if self.items.contains_key(&name) {
+                        self.items = store::index(&store::scan(&self.paths.desktop_dir, self.cfg.desktop.show_hidden, &self.i18n.lang()));
+                        if let Some(item) = self.items.get(&name) {
+                            let item = item.clone();
+                            if let Some(window) = self.window_for(&name) {
+                                window.update(&self.view_for(&item));
+                            }
+                        }
+                    }
+                }
+            }
+            Builtin::CloseWidget | Builtin::Minimize => {
+                if let Some(id) = target.as_ref().and_then(|n| self.win_ids.get(n)).copied() {
+                    if let Some(client) = &self.client {
+                        let _ = client.close(id);
+                    }
+                }
+            }
+            Builtin::Focus => {
+                if let Some(id) = target.as_ref().and_then(|n| self.win_ids.get(n)).copied() {
+                    if let Some(client) = &self.client {
+                        let _ = client.focus(id);
+                    }
+                }
+            }
+            Builtin::About => dialogs::info(
+                &self.i18n.tr("about", &[]),
+                &format!("driftwm-desktop {}\n{}", env!("CARGO_PKG_VERSION"), self.i18n.tr("about_body", &[])),
+                &self.i18n,
+            ),
+            Builtin::Quit => self.quit(),
+        }
+    }
+
+    fn rename(&mut self, name: &str, typed: &str) {
+        let Some(item) = self.items.get(name) else { return };
+        let from = item.path.clone();
+        match actions::rename(&from, typed) {
+            Ok(to) => {
+                // The position belongs to the file, not to its name.
+                if let Some(centre) = self.positions.position(name) {
+                    let size = self.positions.size_of_window(name);
+                    self.positions.set_position(&to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), centre, size);
+                    self.positions.forget(name);
+                }
+                self.latches.forget(&from);
+                self.save_positions();
+                self.rescan();
+            }
+            Err(e) => self.error(&e.to_string()),
+        }
+    }
+
+    fn after_create(&mut self, path: &Path) {
+        self.rescan();
+        if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
+            if self.positions.position(&name).is_none() {
+                let taken: HashSet<Point> = self.positions_all();
+                let slot = self.grid.first_free_slot(self.camera, &taken);
+                self.positions.set_position(&name, self.grid.slot_centre(self.camera, slot), None);
+                self.save_positions();
+            }
+            self.place_all();
+        }
+    }
+
+    fn positions_all(&self) -> HashSet<Point> {
+        self.items
+            .keys()
+            .filter_map(|n| self.positions.position(n))
+            .collect()
+    }
+
+    fn error(&self, message: &str) {
+        tracing::error!("{message}");
+        dialogs::info(&self.i18n.tr("error", &[]), message, &self.i18n);
+    }
+
+    fn update_status(&mut self) {
+        self.status.set(serde_json::json!({
+            "items": self.items.len(),
+            "hidden": self.hidden,
+            "icon_size": self.cfg.desktop.icon_size.id(),
+            "desktop_dir": self.paths.desktop_dir.to_string_lossy(),
+            "state_file": self.paths.state.to_string_lossy(),
+            "camera": [self.camera.0, self.camera.1],
+            "zoom": self.zoom,
+            "outputs": self.outputs.iter().map(|o| o.name.clone()).collect::<Vec<_>>(),
+            "compositor": self.client.as_ref().map(|c| c.socket_path().to_string_lossy().into_owned()),
+            "dropped_snapshots": self.snapshot.dropped(),
+            "queued": self.bridge.queued(),
+        }));
+    }
+}
+
+/// The applications that could take this item, from GIO's own association database.
+fn open_with_choices(item: &DesktopItem) -> Vec<dialogs::AppChoice> {
+    let file = gtk4::gio::File::for_path(&item.path);
+    let apps = gtk4::gio::AppInfo::all_for_type(&item.mime);
+    let mut rows: Vec<dialogs::AppChoice> = apps
+        .into_iter()
+        .filter_map(|app| {
+            let id = app.id()?;
+            Some(dialogs::AppChoice {
+                name: app.display_name().to_string(),
+                id: id.to_string(),
+                icon: None,
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    // The default handler first: the list is a chooser, and the obvious answer should be
+    // at the top.
+    if let Some(default) = gtk4::gio::AppInfo::default_for_type(&item.mime, true).and_then(|a| a.id()) {
+        let default = default.to_string();
+        if let Some(at) = rows.iter().position(|r| r.id == default) {
+            let row = rows.remove(at);
+            rows.insert(0, row);
+        }
+    }
+    let _ = file;
+    rows
+}
+
+/// The key an application is counted under in `launches.json`.
+fn launch_key(item: &DesktopItem) -> String {
+    // A launcher is counted under its own file name on the desktop, which is the key the
+    // `apps` submenu reads back.
+    item.name.clone()
+}
+
+/// Start the desktop and run until the bus, a menu or the compositor asks us to stop.
+pub fn run(args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Result<()> {
+    ui::init()?;
+    let (cfg, existed) = ConfigFile::load(&paths.config)?;
+    if existed {
+        tracing::info!("using {}", paths.config.display());
+    } else {
+        tracing::info!("no config at {}, using the built-in menus", paths.config.display());
+    }
+    for p in cfg.validate() {
+        // Report at startup the same way `config check` does, then carry on without them.
+        tracing::warn!("{p}");
+    }
+    let lang = lang.unwrap_or_else(|| cfg.desktop.lang.clone());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        let flag = Arc::clone(&stop);
+        let id = signal_hook::flag::register(signal, flag)
+            .map_err(|e| Error::other(format!("install a signal handler: {e}")))?;
+        // The id is deliberately leaked: unbinding on drop would leave SIGINT at its
+        // default, which is a hard kill with no chance to save positions.
+        std::mem::forget(id);
+    }
+
+    let main_loop = gtk4::glib::MainLoop::new(None, false);
+    let (bridge, _runner) = ui::UiRunner::new(4096)?;
+    let core = Core::new(main_loop.clone(), paths, cfg, Some(&lang), bridge.clone(), Arc::clone(&stop))?;
+
+    ui::set_inbound_handler(move |batch| {
+        let weak = core_weak();
+        for item in batch {
+            match item {
+                UiInbound::Snapshot(state) => with_core(&weak, |core| core.on_snapshot(*state)),
+                UiInbound::FsChanged => with_core(&weak, |core| core.rescan()),
+                UiInbound::ConfigChanged => {
+                    with_core(&weak, |core| {
+                        match ConfigFile::load(&core.paths.config) {
+                            Ok((cfg, _)) => {
+                                core.cfg = cfg;
+                                core.grid = Grid::new(
+                                    core.cfg.grid.columns,
+                                    core.cfg.grid.spacing,
+                                    core.cfg.grid.origin,
+                                );
+                                core.i18n.set_lang(&crate::ui::i18n::detect(&core.cfg.desktop.lang));
+                                core.sync_windows();
+                                core.place_all();
+                                tracing::info!("config reloaded");
+                            }
+                            // The running config wins: a typo must not cost the desktop
+                            // its menus (§9.1).
+                            Err(e) => tracing::error!("keeping the running config: {e}"),
+                        }
+                    });
+                }
+                UiInbound::Command(cmd) => with_core(&weak, move |core| core.on_command(cmd)),
+                UiInbound::ChildExited { id, ok } => {
+                    tracing::debug!("child {id} exited {}", if ok { "cleanly" } else { "with an error" });
+                }
+            }
+        }
+    });
+
+    tracing::info!(
+        "driftwm-desktop is running on {} ({} items)",
+        core.borrow().paths.desktop_dir.display(),
+        core.borrow().items.len()
+    );
+    main_loop.run();
+    let core = core.borrow_mut();
+    core.save_positions();
+    drop(core);
+    tracing::debug!("driftwm-desktop stopped");
+    Ok(())
+}

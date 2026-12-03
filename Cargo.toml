@@ -1,0 +1,46 @@
+[package]
+name = "driftwm-desktop"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Spatial desktop icons for DriftWM: canvas furniture that the compositor moves"
+license = "GPL-3.0-only"
+repository = "https://github.com/malbiruk/driftwm-desktop"
+readme = "README.md"
+# src/bin kept empty: one binary, `driftwm-desktop`, plus integration tests.
+autobins = true
+
+[dependencies]
+# GTK through its own re-exports (gtk4::gdk / ::gio / ::glib / ::pango) so exactly one
+# version of glib is ever in the graph — the failure mode is a mismatched glib::ExitCode.
+gtk4 = { version = "0.11", features = ["v4_14"] }
+
+# zbus 6 dropped the blocking API; its default runtime (zruntime) is the single-threaded,
+# one-per-thread loop the plan wants, reached with zbus::block_on.
+zbus = { version = "6", default-features = false, features = ["default-rt", "proxy", "service", "tracing"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+
+clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+
+notify = "9"
+dirs = "7"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+trash = "5"
+url = "2"
+signal-hook = "0.3"
+libc = "0.2"
+futures-util = "0.3"
+
+[dev-dependencies]
+proptest = "1"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true

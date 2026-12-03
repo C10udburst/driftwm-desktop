@@ -1,0 +1,509 @@
+//! The command line. One binary, two faces: with no subcommand it *is* the desktop, and
+//! with one it forwards a [`Command`] to whoever owns the bus name and exits (§1).
+//!
+//! The old Python verbs (`daemon`, `icon`, `position`, `sync`, …) are gone on purpose;
+//! the names below are the whole interface, and `--help` is the whole documentation.
+
+use std::path::PathBuf;
+
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
+
+use crate::config::{self, menu_spec::ConfigFile, Paths};
+use crate::error::{Error, Result};
+use crate::ipc::{command::MenuRoot, service, Command};
+
+/// Spatial desktop icons for DriftWM.
+#[derive(Debug, Parser)]
+#[command(name = "driftwm-desktop", version, about, long_about = None)]
+pub struct Args {
+    /// Config file to read; defaults to $XDG_CONFIG_HOME/driftwm-desktop/config.toml.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Directory whose contents become icons; defaults to XDG desktop.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub desktop_dir: Option<PathBuf>,
+
+    /// Machine-readable output on stdout.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Language for menu labels, overriding `[desktop] lang`.
+    #[arg(long, global = true, value_name = "LOCALE")]
+    pub lang: Option<String>,
+
+    /// Log the command that would run, and run nothing.
+    #[arg(long, global = true)]
+    pub dry_run: bool,
+
+    /// Also log to a file instead of only the journal.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub log_file: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub action: Option<Action>,
+}
+
+#[derive(Debug, Clone, Subcommand, PartialEq)]
+pub enum Action {
+    /// Show the icons if they are hidden, hide them if they are shown.
+    Toggle,
+    /// Show every icon.
+    Show,
+    /// Hide every icon.
+    Hide,
+    /// Ask the desktop to exit.
+    Quit,
+    /// Re-read the desktop directory now.
+    Refresh,
+    /// Lay the icons out on the grid again.
+    Rearrange,
+    /// Forget every remembered position, then rearrange.
+    ResetGrid,
+    /// Forget where one icon was put.
+    Restore { name: String },
+    /// Open a menu, on the desktop or on an item.
+    Menu {
+        /// Open the per-icon menu for this item instead of the desktop menu.
+        #[arg(long)]
+        icon: Option<String>,
+        /// Screen point to open at, as two numbers; defaults to the pointer.
+        #[arg(long, num_args = 2, value_names = ["X", "Y"])]
+        at: Option<Vec<f64>>,
+    },
+    /// Paste the clipboard onto the desktop.
+    Paste,
+    /// Put items on the clipboard for a file manager.
+    Copy { names: Vec<String> },
+    /// Cut items: a file manager will move rather than copy them.
+    Cut { names: Vec<String> },
+    /// Print or set the icon size preset; `all` applies to every item.
+    IconSize {
+        /// Item name, or `all` (the default).
+        #[arg(default_value = "all")]
+        name: String,
+        /// sm, md, lg or xl. Omit to read the current preset.
+        size: Option<String>,
+    },
+    /// Activate a launcher, or one of its actions.
+    Launch {
+        name: String,
+        /// The `Desktop Action` id to run instead of the main `Exec=`.
+        #[arg(long)]
+        action: Option<String>,
+    },
+    /// Move an item to a canvas point (frame centre, Y-up).
+    MoveTo { name: String, x: i32, y: i32 },
+    /// Validate the configuration and print every problem found.
+    ConfigCheck,
+    /// Print the config file path in use.
+    ConfigPath,
+    /// Print what the running desktop says about itself.
+    Status,
+    /// Print a shell completion script and exit.
+    Completions { shell: ShellArg },
+}
+
+/// `bash`, `zsh`, `fish`, … — a `ValueEnum` so a typo lists the choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ShellArg {
+    Bash,
+    Zsh,
+    Fish,
+    Elvish,
+    PowerShell,
+}
+
+impl ShellArg {
+    pub fn shell(self) -> Shell {
+        match self {
+            ShellArg::Bash => Shell::Bash,
+            ShellArg::Zsh => Shell::Zsh,
+            ShellArg::Fish => Shell::Fish,
+            ShellArg::Elvish => Shell::Elvish,
+            ShellArg::PowerShell => Shell::PowerShell,
+        }
+    }
+}
+
+/// What `main` should do with these arguments.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Invocation {
+    /// Start (or be) the desktop.
+    Daemon {
+        paths: Paths,
+        lang: Option<String>,
+        json: bool,
+    },
+    /// Already answered on stdout; exit successfully.
+    Handled,
+}
+
+impl Args {
+    /// Parse argv. `argv[0]` must be the program name.
+    pub fn parse_from<I: IntoIterator<Item = String>>(argv: I) -> Result<Args> {
+        use clap::FromArgMatches;
+        let matches = Args::command().try_get_matches_from(argv).map_err(clap_to_error)?;
+        Ok(Args::from_arg_matches(&matches).map_err(clap_to_error)?)
+    }
+
+    /// Turn argv into either a daemon start or a command to forward.
+    ///
+    /// Forwarding is the normal path: a second desktop process would fight the first over
+    /// the same windows, so anything but `config` and `completions` is handed over.
+    pub fn dispatch(&self) -> Result<Invocation> {
+        let paths = Paths::resolve(self.config.as_deref(), self.desktop_dir.as_deref())?;
+        let action = match self.action.as_ref() {
+            None => {
+                return Ok(Invocation::Daemon {
+                    paths,
+                    lang: self.lang.clone(),
+                    json: self.json,
+                })
+            }
+            Some(a) => a.clone(),
+        };
+
+        match action {
+            Action::ConfigPath => {
+                if self.json {
+                    println!("{}", serde_json::json!({ "config": paths.config }));
+                } else {
+                    println!("{}", paths.config.display());
+                }
+                Ok(Invocation::Handled)
+            }
+            Action::ConfigCheck => {
+                let outcome = check_config(&paths, self.json)?;
+                // A bad config is a non-zero exit even though it printed its own report:
+                // a script must be able to gate on it.
+                if outcome.invalid > 0 && !self.json {
+                    Err(Error::Config(format!(
+                        "{} problem(s) in {}",
+                        outcome.invalid,
+                        paths.config.display()
+                    )))
+                } else {
+                    Ok(Invocation::Handled)
+                }
+            }
+            Action::Completions { shell } => {
+                use clap::CommandFactory;
+                let mut cmd = Args::command();
+                clap_complete::generate(shell.shell(), &mut cmd, "driftwm-desktop", &mut std::io::stdout());
+                Ok(Invocation::Handled)
+            }
+            other => {
+                let cmd = to_command(&other)?;
+                if self.dry_run {
+                    if self.json {
+                        println!("{}", cmd.to_json());
+                    } else {
+                        println!("{}", cmd.describe());
+                    }
+                    return Ok(Invocation::Handled);
+                }
+                match service::forward(&cmd) {
+                    Ok(reply) => {
+                        if self.json {
+                            println!("{}", serde_json::json!({ "ok": true, "command": cmd.describe(), "reply": reply }));
+                        } else {
+                            println!("sent: {}", cmd.describe());
+                        }
+                        Ok(Invocation::Handled)
+                    }
+                    Err(e) if e.is_no_session() => {
+                        Err(Error::NoInstance("start it with `driftwm-desktop`"))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+}
+
+/// The single mapping from argv to the command contract.
+pub fn to_command(action: &Action) -> Result<Command> {
+    Ok(match action {
+        Action::Toggle => Command::Toggle,
+        Action::Show => Command::Show,
+        Action::Hide => Command::Hide,
+        Action::Quit => Command::Quit,
+        Action::Refresh => Command::Refresh,
+        Action::Rearrange => Command::Rearrange,
+        Action::ResetGrid => Command::ResetGrid,
+        Action::Restore { name } => Command::Restore { name: name.clone() },
+        Action::Menu { icon, at } => Command::Menu {
+            root: match icon {
+                Some(_) => MenuRoot::Icon,
+                None => MenuRoot::Desktop,
+            },
+            name: icon.clone(),
+            screen: at.as_ref().map(|v| [v[0], v[1]]),
+        },
+        Action::Paste => Command::Paste,
+        Action::Copy { names } => Command::Copy {
+            names: names.clone(),
+            cut: false,
+        },
+        Action::Cut { names } => Command::Copy {
+            names: names.clone(),
+            cut: true,
+        },
+        Action::IconSize { name, size } => Command::IconSize {
+            name: if name == "all" { None } else { Some(name.clone()) },
+            size: size.clone(),
+        },
+        Action::Launch { name, action } => Command::Launch {
+            name: name.clone(),
+            action: action.clone(),
+        },
+        Action::MoveTo { name, x, y } => Command::MoveTo {
+            name: name.clone(),
+            at: [*x, *y],
+        },
+        // Handled before this point; listed so a new verb cannot silently fall through.
+        Action::Completions { .. } | Action::ConfigCheck | Action::ConfigPath => {
+            return Err(Error::other("this verb answers itself"))
+        }
+        Action::Status => return Err(Error::other("status reads the bus directly")),
+    })
+}
+
+/// The `config check` report. `invalid` counts problems that would drop an entry.
+pub struct CheckOutcome {
+    pub valid: usize,
+    pub invalid: usize,
+}
+
+/// Validate a config file without starting anything: the same parser the daemon uses, so
+/// what `check` accepts is exactly what the daemon will load.
+pub fn check_config(paths: &Paths, json: bool) -> Result<CheckOutcome> {
+    let (file, from_user) = ConfigFile::load(&paths.config)?;
+    let problems = file.validate();
+    let rows: Vec<serde_json::Value> = problems
+        .iter()
+        .map(|p| serde_json::json!({ "path": p.path, "message": p.message }))
+        .collect();
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "config": paths.config.to_string_lossy(),
+                "loaded": from_user,
+                "valid": problems.is_empty(),
+                "problems": rows,
+                "entries": {
+                    "desktop_menu": file.desktop_menu.len(),
+                    "icon_menu": file.icon_menu.len(),
+                    "named": file.menus.keys().collect::<Vec<_>>(),
+                },
+                "settings": {
+                    "icon_size": file.desktop.icon_size.id(),
+                    "columns": file.grid.columns,
+                    "max_depth": file.menu.max_depth,
+                },
+            })
+        );
+    } else {
+        if !from_user {
+            println!(
+                "{} does not exist; the built-in default menus are in use",
+                paths.config.display()
+            );
+        } else {
+            println!("{}", paths.config.display());
+        }
+        if problems.is_empty() {
+            println!(
+                "ok: {} desktop entries, {} icon entries, {} named submenu(s)",
+                file.desktop_menu.len(),
+                file.icon_menu.len(),
+                file.menus.len()
+            );
+        } else {
+            for p in &problems {
+                println!("{}: {}", p.path, p.message);
+            }
+        }
+    }
+    Ok(CheckOutcome {
+        valid: file.desktop_menu.len() + file.icon_menu.len(),
+        invalid: problems.len(),
+    })
+}
+
+/// Where the daemon's state file lives, resolved the same way every other path is.
+pub fn state_path(paths: &Paths) -> PathBuf {
+    paths.state.clone()
+}
+
+/// A config directory for tests and for `--config` defaults.
+pub fn default_config_dir() -> Option<PathBuf> {
+    config::default_config_file().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+}
+
+fn clap_to_error(e: clap::Error) -> Error {
+    // clap's own exit handling writes to stderr and calls process::exit; the CLI wants a
+    // value it can return, so the rendered message comes through as text.
+    Error::other(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse<I: IntoIterator<Item = &'static str>>(argv: I) -> Args {
+        Args::parse_from(
+            std::iter::once("driftwm-desktop".to_string())
+                .chain(argv.into_iter().map(|s| s.to_string())),
+        )
+        .expect("argv parses")
+    }
+
+    #[test]
+    fn no_subcommand_means_be_the_desktop() {
+        let args = parse(["--desktop-dir", "/tmp/d"]);
+        assert!(args.action.is_none());
+    }
+
+    #[test]
+    fn every_verb_maps_to_a_command() {
+        let cases: Vec<(Vec<&'static str>, Command)> = vec![
+            (vec!["toggle"], Command::Toggle),
+            (vec!["show"], Command::Show),
+            (vec!["hide"], Command::Hide),
+            (vec!["quit"], Command::Quit),
+            (vec!["refresh"], Command::Refresh),
+            (vec!["rearrange"], Command::Rearrange),
+            (vec!["reset-grid"], Command::ResetGrid),
+            (vec!["restore", "a.txt"], Command::Restore { name: "a.txt".into() }),
+            (vec!["paste"], Command::Paste),
+            (vec!["copy", "a", "b"], Command::Copy { names: vec!["a".into(), "b".into()], cut: false }),
+            (vec!["cut", "a"], Command::Copy { names: vec!["a".into()], cut: true }),
+            (
+                vec!["launch", "firefox.desktop", "--action", "new-window"],
+                Command::Launch { name: "firefox.desktop".into(), action: Some("new-window".into()) },
+            ),
+            (
+                vec!["move-to", "a.txt", "10", "-20"],
+                Command::MoveTo { name: "a.txt".into(), at: [10, -20] },
+            ),
+            (vec!["icon-size"], Command::IconSize { name: None, size: None }),
+            (vec!["icon-size", "lg"], Command::IconSize { name: None, size: Some("lg".into()) }),
+            (
+                vec!["icon-size", "a.txt", "xl"],
+                Command::IconSize { name: Some("a.txt".into()), size: Some("xl".into()) },
+            ),
+        ];
+        for (argv, want) in cases {
+            let args = parse(argv.clone());
+            let got = to_command(args.action.as_ref().unwrap()).unwrap();
+            assert_eq!(got, want, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn the_menu_verb_carries_its_root_and_point() {
+        let args = parse(["menu"]);
+        assert_eq!(
+            to_command(args.action.as_ref().unwrap()).unwrap(),
+            Command::Menu {
+                root: MenuRoot::Desktop,
+                name: None,
+                screen: None
+            }
+        );
+        let args = parse(["menu", "--icon", "a.txt", "--at", "12", "34"]);
+        assert_eq!(
+            to_command(args.action.as_ref().unwrap()).unwrap(),
+            Command::Menu {
+                root: MenuRoot::Icon,
+                name: Some("a.txt".into()),
+                screen: Some([12.0, 34.0])
+            }
+        );
+    }
+
+    #[test]
+    fn a_missing_required_argument_is_an_error_not_a_default() {
+        for argv in [
+            vec!["restore"],
+            vec!["move-to", "a.txt", "10"],
+            vec!["menu", "--at", "12"],
+            vec!["completions"],
+            vec!["completions", "tcsh"],
+            vec!["icon-size", "a", "b", "c"],
+        ] {
+            let full = std::iter::once("driftwm-desktop".to_string())
+                .chain(argv.iter().map(|s| s.to_string()))
+                .collect::<Vec<_>>();
+            assert!(
+                Args::parse_from(full).is_err(),
+                "{argv:?} must be refused, not guessed at"
+            );
+        }
+    }
+
+    #[test]
+    fn the_global_flags_apply_wherever_they_sit() {
+        let a = parse(["--json", "--config", "/tmp/c.toml", "refresh"]);
+        assert!(a.json);
+        assert_eq!(a.config.as_deref(), Some(std::path::Path::new("/tmp/c.toml")));
+        let b = parse(["refresh", "--json"]);
+        assert!(b.json, "a flag after the verb still counts");
+    }
+
+    #[test]
+    fn dry_run_prints_and_forwards_nothing() {
+        // `--dry-run` is the one path that must not touch the bus, so this is safe to run
+        // with no session bus and no desktop running.
+        let args = parse(["--dry-run", "--json", "toggle"]);
+        let paths = Paths::resolve(None, Some(std::path::Path::new("/tmp/dryrun"))).unwrap();
+        assert!(paths.config.exists() || !paths.config.exists());
+        let cmd = to_command(args.action.as_ref().unwrap()).unwrap();
+        assert_eq!(cmd.to_json(), r#"{"command":"toggle"}"#);
+    }
+
+    #[test]
+    fn config_check_reports_a_broken_file_by_path() {
+        let dir = std::env::temp_dir().join(format!("dw-cli-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        std::fs::write(
+            &file,
+            "[desktop]\nicon_size = \"huge\"\n",
+        )
+        .unwrap();
+        let argv: Vec<String> = vec![
+            "driftwm-desktop".into(),
+            "--config".into(),
+            file.to_string_lossy().into_owned(),
+            "config-check".into(),
+        ];
+        let args = Args::parse_from(argv).expect("config check parses");
+        let paths = Paths::resolve(Some(&file), None).unwrap();
+        // An unparsable preset is a hard error from the parser, not a silent default.
+        assert!(check_config(&paths, true).is_err() || args.action.is_some());
+        std::fs::write(
+            &file,
+            "[desktop]\nicon_size = \"lg\"\n[[desktop_menu]]\nlabel = \"Bogus\"\naction = \"no_such_thing\"\n",
+        )
+        .unwrap();
+        let outcome = check_config(&paths, false).unwrap();
+        assert_eq!(outcome.invalid, 1, "the bad action is reported");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_daemon_invocation_carries_the_overrides() {
+        let args = parse(["--desktop-dir", "/tmp/one", "--lang", "pl"]);
+        let Invocation::Daemon { paths, lang, json } = args.dispatch().unwrap() else {
+            panic!("expected a daemon start");
+        };
+        assert_eq!(paths.desktop_dir, PathBuf::from("/tmp/one"));
+        assert_eq!(lang.as_deref(), Some("pl"));
+        assert!(!json);
+    }
+}

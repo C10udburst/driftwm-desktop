@@ -1,0 +1,216 @@
+# driftwm-desktop — menus and settings.
+#
+# This is the compiled-in default (`assets/menu.default.toml`) and what
+# `driftwm-desktop config init` writes. Nothing about the two menus is hard-coded:
+# labels, icons, order and presence all live here, and anything driftwm-related is an
+# arbitrary command string rather than a mapping this app maintains.
+#
+# After editing: `driftwm-desktop config check` (reports every problem and exits
+# non-zero), and the file is hot-reloaded while the app runs.
+
+[desktop]
+lang = "auto"                # or "en" / "pl" / any locale code
+icon_size = "md"             # sm | md | lg | xl; per-item overrides live in the state file
+drag_threshold_px = 4        # motion past this starts the compositor move grab
+commit_idle_ms = 200         # a window quiet this long has finished moving
+save_debounce_ms = 300       # at most one state write per quiet stretch
+launch_debounce_ms = 800     # second launch of the same item inside this is suppressed
+show_hidden = false          # dotfiles on the desktop
+terminal = ""                # last resort for open_terminal_here, after the portal and $TERMINAL
+icon_theme = ""              # empty follows the system theme
+
+[grid]
+columns = 8
+spacing = [140, 100]         # canvas units between slots; zoom-invariant
+origin = [-350, 250]         # first slot, relative to the camera centre (Y-up)
+
+[menu]
+max_depth = 4
+show_icons = true
+
+[menu.apps]
+categories = []              # empty means every category
+limit = 25
+show_icon = true
+recent = true                # order by the launch counters
+filter_key = true            # type-ahead, where the surface supports one
+
+# ---------------------------------------------------------------- desktop menu
+
+[[desktop_menu]]
+action = "new_folder"
+
+[[desktop_menu]]
+action = "new_file"
+
+[[desktop_menu]]
+action = "new_launcher"
+
+[[desktop_menu]]
+separator = true
+
+[[desktop_menu]]
+action = "paste"
+enabled = "clip"             # greyed out unless the clipboard has something we can write
+
+[[desktop_menu]]
+separator = true
+
+[[desktop_menu]]
+action = "open_in_files"
+
+[[desktop_menu]]
+action = "open_terminal_here"
+
+[[desktop_menu]]
+separator = true
+
+[[desktop_menu]]
+action = "rearrange_icons"
+
+[[desktop_menu]]
+action = "sort_by_name"
+
+[[desktop_menu]]
+action = "reset_grid"
+
+[[desktop_menu]]
+separator = true
+
+[[desktop_menu]]
+label = { en = "Icon Size", pl = "Rozmiar ikon" }
+menu = "icon_size"           # the radio submenu, checked against the current default
+
+[[desktop_menu]]
+separator = true
+
+[[desktop_menu]]
+action = "refresh"
+
+[[desktop_menu]]
+action = "restore_positions"
+
+[[desktop_menu]]
+action = "toggle_hidden"
+
+[[desktop_menu]]
+separator = true
+
+[[desktop_menu]]
+label = { en = "Launch", pl = "Uruchom" }
+icon = "applications-all"
+menu = "apps"                # installed .desktop entries, regenerated on open
+
+# Anything driftwm can do is one line here: every `driftwm msg` subcommand and every
+# [keybindings] action, with no release of this app in between.
+[[desktop_menu]]
+label = { en = "Views", pl = "Widoki" }
+icon = "video-display"
+menu = "views"
+
+[[desktop_menu]]
+separator = true
+
+[[desktop_menu]]
+action = "about"
+
+[[desktop_menu]]
+action = "quit"
+
+# ---------------------------------------------------------------- named submenu
+
+[[menus.views]]
+label = { en = "Reset zoom", pl = "Resetuj zoom" }
+icon = "zoom-original"
+exec = "driftwm msg zoom 1.0"
+
+[[menus.views]]
+label = { en = "Go to origin", pl = "Idź do początku" }
+icon = "go-home"
+exec = "driftwm msg camera 0 0"
+
+[[menus.views]]
+label = { en = "Zoom to fit", pl = "Dopasuj zoom" }
+icon = "zoom-fit-best"
+exec = "driftwm msg action zoom-to-fit"
+
+[[menus.views]]
+label = { en = "Home toggle", pl = "Przełącz pulpit" }
+icon = "user-desktop"
+exec = "driftwm msg action home-toggle"
+
+[[menus.views]]
+label = { en = "Bookmarks", pl = "Zakładki" }
+menu = "bookmarks"
+
+[[menus.views]]
+label = { en = "Terminal on the desktop", pl = "Terminal na pulpicie" }
+icon = "utilities-terminal"
+argv = ["alacritty", "--working-directory", "%desktop"]
+cwd = "%desktop"
+
+# ---------------------------------------------------------------- per-icon menu
+#
+# A launcher's own [Desktop Action …] rows are inserted after `launch` automatically,
+# so Immich-style multi-action entries work without being configured.
+
+[[icon_menu]]
+action = "launch"
+when = "file"
+
+[[icon_menu]]
+action = "open"
+when = "dir"
+
+[[icon_menu]]
+action = "open_with"
+when = "file"
+
+[[icon_menu]]
+action = "open_in_files"
+
+[[icon_menu]]
+action = "reveal"
+
+[[icon_menu]]
+action = "open_terminal_here"
+
+[[icon_menu]]
+separator = true
+
+[[icon_menu]]
+action = "cut"
+
+[[icon_menu]]
+action = "copy"
+
+[[icon_menu]]
+action = "rename"
+
+[[icon_menu]]
+separator = true
+
+[[icon_menu]]
+action = "trash"
+
+[[icon_menu]]
+action = "delete_permanently"
+
+[[icon_menu]]
+action = "properties"
+
+[[icon_menu]]
+separator = true
+
+[[icon_menu]]
+label = { en = "Icon Size", pl = "Rozmiar ikon" }
+menu = "icon_size"
+
+[[icon_menu]]
+action = "reload_window"
+
+[[icon_menu]]
+separator = true
+
+[[icon_menu]]
+action = "close_widget"
