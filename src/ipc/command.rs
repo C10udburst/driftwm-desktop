@@ -62,6 +62,20 @@ pub enum Command {
     CopySelection {
         cut: bool,
     },
+    /// Select every item on the desktop. A desktop widget is not the keyboard focus, so a
+    /// Ctrl+A typed anywhere reaches the desktop only as a forwarded verb — which is what
+    /// this is for, and why the key itself belongs in the compositor's config.
+    SelectAll,
+    /// Select nothing.
+    Deselect,
+    /// Select what falls inside a box, which is a rubber-band selection.
+    ///
+    /// The box is two opposite corners in canvas units, in either order, so the caller does
+    /// not have to know which way its own Y runs — and the caller has to be the compositor,
+    /// because a drag that starts on empty canvas never reaches a client at all.
+    SelectRect {
+        corners: [f64; 4],
+    },
     /// Set the preset for one item, or for every item when `name` is absent. Reading it
     /// back is what `--json` prints.
     IconSize {
@@ -124,6 +138,12 @@ impl Command {
             Command::CopySelection { cut } => {
                 format!("{} <selection>", if *cut { "cut" } else { "copy" })
             }
+            Command::SelectAll => "select-all".into(),
+            Command::Deselect => "deselect".into(),
+            Command::SelectRect { corners } => format!(
+                "select-rect {} {} {} {}",
+                corners[0], corners[1], corners[2], corners[3]
+            ),
             Command::IconSize { name, size } => match (name, size) {
                 (None, Some(s)) => format!("icon-size {s}"),
                 (Some(n), Some(s)) => format!("icon-size {n} {s}"),

@@ -57,10 +57,14 @@ pub struct PositionStore {
     /// Per-item overrides; absent means `default_size`.
     pub sizes: BTreeMap<String, IconSize>,
     pub items: BTreeMap<String, StoredItem>,
-    /// Per-item visibility — the show/hide feature. The dotfile policy is *config*
-    /// (`[desktop] show_hidden`), never state, so two machines sharing a state file
-    /// can still differ.
+    /// Per-item visibility — the show/hide feature.
     pub hidden_items: BTreeSet<String>,
+    /// The dotfile policy, once the person has toggled it on the desktop. `[desktop]
+    /// show_hidden` is the default and this is the override: a row labelled "Show Hidden
+    /// Files" has to survive a restart, and a choice the person made is exactly what this
+    /// file is for. `None` means they never touched it, so the config still answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_hidden: Option<bool>,
     pub saved_at: i64,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -75,6 +79,7 @@ impl Default for PositionStore {
             sizes: BTreeMap::new(),
             items: BTreeMap::new(),
             hidden_items: BTreeSet::new(),
+            show_hidden: None,
             saved_at: 0,
             extra: Map::new(),
         }
@@ -209,6 +214,12 @@ impl PositionStore {
 
     pub fn is_hidden(&self, name: &str) -> bool {
         self.hidden_items.contains(name)
+    }
+
+    /// Remember the dotfile choice. `Some` is what the person asked for; `None` hands the
+    /// question back to `[desktop] show_hidden`.
+    pub fn set_show_hidden(&mut self, show: bool) {
+        self.show_hidden = Some(show);
     }
 
     pub fn set_hidden(&mut self, name: &str, hidden: bool) {

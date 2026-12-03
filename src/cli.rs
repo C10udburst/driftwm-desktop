@@ -76,6 +76,20 @@ pub enum Action {
         #[arg(long, num_args = 2, value_names = ["X", "Y"])]
         at: Option<Vec<f64>>,
     },
+    /// Select every icon. Typed keys reach the desktop only through the compositor, so
+    /// Ctrl+A belongs in driftwm's config pointing here.
+    SelectAll,
+    /// Select nothing.
+    Deselect,
+    /// Select what falls inside a box of canvas coordinates: the two opposite corners of a
+    /// rubber band, in either order. The gesture is the compositor's, the selection is ours.
+    SelectRect {
+        // `allow_hyphen_values` because a canvas runs Y-up and the origin is in the middle:
+        // half the coordinates a rubber band produces are negative, and clap must not read
+        // `-180` as an option.
+        #[arg(num_args = 4, value_names = ["X0", "Y0", "X1", "Y1"], allow_hyphen_values = true)]
+        corners: Vec<f64>,
+    },
     /// Paste the clipboard onto the desktop.
     Paste,
     /// Put items on the clipboard for a file manager.
@@ -350,6 +364,18 @@ pub fn to_command(action: &Action) -> Result<Command> {
             name: icon.clone(),
             screen: at.as_ref().map(|v| [v[0], v[1]]),
         },
+        Action::SelectAll => Command::SelectAll,
+        Action::Deselect => Command::Deselect,
+        Action::SelectRect { corners } => {
+            if corners.len() != 4 {
+                return Err(crate::Error::other(
+                    "select-rect wants four numbers: two opposite canvas corners",
+                ));
+            }
+            Command::SelectRect {
+                corners: [corners[0], corners[1], corners[2], corners[3]],
+            }
+        }
         Action::Paste => Command::Paste,
         // `--selected` asks the desktop to copy what it has selected; naming items and
         // asking for the selection are different questions, and the flag answers the one
@@ -628,6 +654,41 @@ mod tests {
                 name: None,
                 screen: None
             }
+        );
+    }
+
+    #[test]
+    fn a_rubber_band_is_two_canvas_corners() {
+        let args = parse(["select-rect", "10", "20", "340", "-180"]);
+        assert_eq!(
+            to_command(args.action.as_ref().unwrap()).unwrap(),
+            Command::SelectRect {
+                corners: [10.0, 20.0, 340.0, -180.0]
+            }
+        );
+        // Four numbers or none: a half a rectangle is not a selection, it is a guess.
+        let argv = std::iter::once("driftwm-desktop".to_string())
+            .chain(
+                ["select-rect", "10", "20", "340"]
+                    .iter()
+                    .map(|s| s.to_string()),
+            )
+            .collect::<Vec<_>>();
+        assert!(
+            Args::parse_from(argv).is_err(),
+            "three corners are not a box"
+        );
+    }
+
+    #[test]
+    fn the_selection_verbs_are_verbs() {
+        assert_eq!(
+            to_command(parse(["select-all"]).action.as_ref().unwrap()).unwrap(),
+            Command::SelectAll
+        );
+        assert_eq!(
+            to_command(parse(["deselect"]).action.as_ref().unwrap()).unwrap(),
+            Command::Deselect
         );
     }
 

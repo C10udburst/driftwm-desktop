@@ -150,12 +150,11 @@ impl Core {
         let setting = lang.unwrap_or(&cfg.desktop.lang);
         i18n.set_lang(&crate::ui::i18n::detect(setting));
 
-        let items = store::index(&store::scan(
-            &paths.desktop_dir,
-            cfg.desktop.show_hidden,
-            i18n.lang(),
-        ));
+        // State first: a desktop that was told to show its dotfiles shows them from the
+        // first frame, not from the second.
         let positions = PositionStore::load(&paths.state);
+        let show_hidden = positions.show_hidden.unwrap_or(cfg.desktop.show_hidden);
+        let items = store::index(&store::scan(&paths.desktop_dir, show_hidden, i18n.lang()));
         let grid = Grid::new(cfg.grid.columns, cfg.grid.spacing, cfg.grid.origin);
 
         let client = match Client::from_env() {
@@ -443,6 +442,8 @@ impl Core {
 
     /// Push the selection onto every window. Cheap and total: the set is small and a
     /// class the widget already has is not re-added.
+    /// Centre inside the rubber band, or inside nothing: an empty drag selects nothing, and
+    /// a box drawn anywhere selects what it covers.
     fn paint_selection(&mut self) {
         for window in &self.windows {
             let on = self.selected.contains(window.name());
@@ -644,6 +645,36 @@ impl Core {
                 }
                 self.clipboard_offer(&paths, cut);
             }
+            Command::SelectAll => {
+                self.selected = self.items.keys().cloned().collect();
+                self.select_anchor = self.windows.first().map(|w| w.name().to_string());
+                self.paint_selection();
+            }
+            Command::Deselect => {
+                self.selected.clear();
+                self.select_anchor = None;
+                self.paint_selection();
+            }
+            Command::SelectRect { corners } => {
+                let inside = rect_contains(corners);
+                self.selected = self
+                    .windows
+                    .iter()
+                    .filter_map(|w| {
+                        self.positions
+                            .position(w.name())
+                            .map(|point| (w.name().to_string(), point))
+                    })
+                    .filter(|(_, point)| inside(*point))
+                    .map(|(name, _)| name)
+                    .collect();
+                self.select_anchor = self
+                    .selected
+                    .iter()
+                    .min_by_key(|n| self.windows.iter().position(|w| w.name() == **n))
+                    .cloned();
+                self.paint_selection();
+            }
             Command::IconSize { name, size } => {
                 self.icon_size_command(name.as_deref(), size.as_deref())
             }
@@ -755,10 +786,18 @@ impl Core {
         }
     }
 
+    /// The dotfile policy in force: what the person last toggled on the desktop, or the
+    /// config's answer if they never touched it.
+    fn show_hidden(&self) -> bool {
+        self.positions
+            .show_hidden
+            .unwrap_or(self.cfg.desktop.show_hidden)
+    }
+
     fn rescan(&mut self) {
         let items = store::index(&store::scan(
             &self.paths.desktop_dir,
-            self.cfg.desktop.show_hidden,
+            self.show_hidden(),
             self.i18n.lang(),
         ));
         self.items = items;
@@ -1298,7 +1337,17 @@ impl Core {
                 self.save_positions();
                 self.place_all();
             }
-            Builtin::ToggleIcons | Builtin::ToggleHidden => self.set_visible(self.hidden),
+            Builtin::ToggleIcons => self.set_visible(self.hidden),
+            Builtin::ToggleHidden => {
+                // The row is labelled "Show Hidden Files", so this is about dotfiles and
+                // not about whether the desktop has its icons at all — which is what
+                // `ToggleIcons`, `show` and `hide` are for.
+                let now = !self.show_hidden();
+                self.positions.set_show_hidden(now);
+                self.save_positions();
+                self.rescan();
+                tracing::info!("dotfiles {}", if now { "shown" } else { "hidden" });
+            }
             Builtin::ShowAll => {
                 for name in self.items.keys() {
                     self.positions.set_hidden(name, false);
@@ -1445,7 +1494,7 @@ impl Core {
                     if self.items.contains_key(&name) {
                         self.items = store::index(&store::scan(
                             &self.paths.desktop_dir,
-                            self.cfg.desktop.show_hidden,
+                            self.show_hidden(),
                             self.i18n.lang(),
                         ));
                         if let Some(item) = self.items.get(&name) {
@@ -1785,6 +1834,21 @@ pub fn run(_args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Resu
     Ok(())
 }
 
+/// The inside of a rubber band, given two opposite corners in either order.
+///
+/// The order is not the caller's problem: a drag gives one corner and the pointer, and
+/// which of them is upper-left depends on the way the person moved, and on which way the
+/// canvas Y runs. An icon is inside when its centre is, which is what the eye does with a
+/// rectangle drawn over a grid.
+fn rect_contains(corners: [f64; 4]) -> impl Fn((i32, i32)) -> bool {
+    let [ax, ay, bx, by] = corners;
+    let (x0, x1) = (ax.min(bx), ax.max(bx));
+    let (y0, y1) = (ay.min(by), ay.max(by));
+    move |(x, y)| {
+        f64::from(x) >= x0 && f64::from(x) <= x1 && f64::from(y) >= y0 && f64::from(y) <= y1
+    }
+}
+
 /// The inclusive run of names from `anchor` to `target` in the order given — which is the
 /// order the icons were scanned in, and therefore the order the user reads them.
 ///
@@ -1803,7 +1867,27 @@ fn range_between(order: &[String], anchor: &str, target: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::range_between;
+    #[test]
+    fn a_rubber_band_selects_by_centre_and_not_by_corner_order() {
+        let corners = rect_contains([100.0, 200.0, 300.0, 400.0]);
+        assert!(
+            corners((100, 200)),
+            "the edge is inside, as a rubber band's is"
+        );
+        assert!(corners((250, 350)));
+        assert!(!corners((99, 300)));
+        assert!(!corners((301, 400)));
+        // The same box, drawn the other way round: from bottom-right to top-left.
+        let reversed = rect_contains([300.0, 400.0, 100.0, 200.0]);
+        assert!(reversed((250, 350)));
+        assert!(!reversed((99, 300)));
+        // A canvas runs Y-up, so a band dragged downward has the greater Y first.
+        let downward = rect_contains([0.0, 0.0, 100.0, -100.0]);
+        assert!(downward((50, -50)));
+        assert!(!downward((50, 10)));
+    }
+
+    use super::{range_between, rect_contains};
 
     #[test]
     fn shift_click_spans_the_icons_between_the_anchor_and_the_target() {

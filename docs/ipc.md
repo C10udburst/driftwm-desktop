@@ -184,10 +184,9 @@ Every question `doctor` asks outside the process goes through `crate::probe`, wi
 deadline of 1.2 s each: a session bus that is up and silent costs it a warning and a
 second, not a Ctrl-C.
 
-## The keyboard
+## The keyboard, and who can actually see it
 
-An icon window claims these keys itself, on the window — they are not compositor
-bindings, and nothing is forwarded:
+An icon window claims keys on itself, with a controller per window:
 
 | Key | Does |
 | --- | --- |
@@ -196,18 +195,44 @@ bindings, and nothing is forwarded:
 | Shift+click | select the run of icons from the last clicked one to this one |
 | Ctrl+A | select every icon |
 | Ctrl+C / Ctrl+X | copy / cut the selection (`text/uri-list` plus the GNOME cut flag) |
-| Ctrl+V | paste at… well, onto the desktop directory |
+| Ctrl+V | paste into the desktop directory |
 | Delete | to trash, one per selected item |
 | F2 | rename the first selected item |
 | Escape | clear the selection |
 
-Whether any of this reaches the desktop is the compositor's decision, not ours: these
-windows are desktop widgets, and giving a desktop widget keyboard focus is something
-driftwm may decline to do forever. The clipboard verbs therefore have a second door —
-`driftwm-desktop copy --selected` — which asks the running desktop to copy *its*
-selection and can be driven from anywhere, including a driftwm keybinding. Binding
-`Ctrl+c` globally is not recommended: it would be taken from every terminal on the
-machine. `SUPER+c` is the sane form of the same idea.
+**Whether a key reaches the desktop is the compositor's decision, not ours.** These windows
+are desktop widgets, and a widget that is never given keyboard focus never sees a keypress —
+so the same nine things are also verbs, and a verb can be driven from anywhere:
+
+| Verb | Asks the running desktop to |
+| --- | --- |
+| `select-all` | select every icon |
+| `deselect` | select nothing |
+| `select-rect X0 Y0 X1 Y1` | select what falls inside a box of canvas coordinates |
+| `copy --selected` | put the selection on the clipboard |
+| `cut --selected` | put the selection on the clipboard as a move |
+| `paste` | paste the clipboard into the desktop directory |
+| `trash NAME…`, `rename NAME NEW`, `launch NAME` | do that, to named items |
+
+A rubber band is the same division of labour. A press on empty canvas is a press on the
+compositor: no client under it is told anything, so no desktop can draw its own selection
+rectangle. driftwm owns the gesture — the drag, the rectangle, the modifiers — and the
+selection is one call at the end:
+
+```text
+drag begins on empty canvas  →  driftwm draws the band
+drag ends                   →  driftwm-desktop select-rect X0 Y0 X1 Y1
+```
+
+That last line is the shape of the call rather than a copyable config line: driftwm has to
+supply the two corners, and only the compositor knows them.
+
+The corners may come in either order, and negative numbers are normal: the canvas Y runs up
+from an origin in the middle. An icon is inside when its centre is.
+
+Binding `Ctrl+c` globally is not recommended — it would be taken from every terminal on the
+machine — and neither is `Ctrl+a`. `SUPER+c` and `SUPER+a` are the sane forms of the same
+ideas.
 
 ## From driftwm
 
