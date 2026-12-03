@@ -1,10 +1,17 @@
-# driftwm-desktop → Rust rewrite plan
+# driftwm-desktop → Rust rewrite plan (GTK 4)
 
-Target stack: **Rust + cxx-Qt (Qt 6 Widgets in C++) + zbus**. Movement is handed to the compositor:
-`widget = "movable"` (driftwm PR #349) + the icon window forcing itself into the compositor's drag
-state with `QWindow::startSystemMove()`. Both context menus (desktop and per-icon) are **data**: they
-come from a config file, and anything driftwm-related in them is an arbitrary command, not a
-hard-coded mapping.
+Target stack: **Rust + gtk4-rs (GTK 4 Widgets, no C++) + zbus**. Movement is handed to the compositor:
+`widget = "movable"` (driftwm PR #349) + the icon window handing itself to the compositor's drag
+state with `gdk::Toplevel::begin_move()` (= `xdg_toplevel::move`). Both context menus (desktop and
+per-icon) are **data**: they come from a config file, and anything driftwm-related in them is an
+arbitrary command, not a hard-coded mapping.
+
+Why not cxx-Qt, and why GTK over egui/iced/Slint, is settled with measurements in
+[`docs/gui-framework.md`](docs/gui-framework.md). Short version: cxx-Qt cannot compile on
+rustc 1.95 (it emits `include!` inside an `extern` block — unfixed upstream), and egui/iced sit on
+winit, which has no drag *source* and a text-only clipboard, so the two features this app is most
+likely to be judged on (drag icons into Dolphin, paste a screenshot onto the desktop) are
+impossible there.
 
 ## 0. Verified reference points
 
@@ -16,10 +23,10 @@ hard-coded mapping.
 | driftwm `src/ipc/mod.rs:769-841`, `:860-893`, `src/state/mod.rs:1479` | `cmd_move` moves any canvas widget (refuses pinned/fullscreen/not-on-screen-yet); `cmd_resize` refuses immovable widgets **and** anything under an interactive grab or still settling |
 | driftwm `src/ipc/{protocol,client}.rs` | NDJSON over `$XDG_RUNTIME_DIR/driftwm/ipc-<WAYLAND_DISPLAY>.sock`, `DRIFTWM_SOCKET` override, `Request`/`Reply`/`Event` shapes, `WindowInfo.{id,pid,is_widget,position,size}`, `Cursor` reply carries screen **and** canvas point, `msg camera|zoom|action|bookmark` grammar |
 | driftwm `docs/config.md:771-816, 932-967` | `[keybindings]` actions (`zoom-reset`, `home-toggle`, `go-to-bookmark`, `exec`, `exec-terminal`, `spawn`); mouse-binding actions are a *separate*, smaller vocabulary |
-| qt/qtwayland `6.9` `qwaylandwindow.cpp:163-178`, `:1794-1800` | app_id comes **verbatim** from `QGuiApplication::desktopFileName()` at surface creation (no `.desktop` stripping anymore); `startSystemMove()` → `xdg_toplevel::move` with the last input device/serial |
-| KDAB/cxx-qt `0.10.0` README, `examples/` | Qt 5.15 + all Qt 6; QWidgets marked "limited" (no `QMenu`/`QDrag`/`QInputDialog` in Rust); `CxxQtBuilder` in `build.rs`; Qt discovered through qmake; `examples/demo_threading` |
-| zbus changelog `6.0.0` (2026-10-16), `zbus/src/` tree | **blocking API and blocking proxies removed**; any runtime accepted via `Builder::runtime`; `zruntime` 0.2.4 is the single-threaded option |
-| nixpkgs on this machine | `qt6.qtbase` 6.11.3, rustc/cargo 1.95.0, crane 0.21.6, **no `cxx-qt` package** (`nix eval nixpkgs#cxx-qt` → not found) |
+| **GTK4 probe in this sandbox** (gtk4-rs 0.11.5 / GTK 4.22.5 / rustc 1.95.0, release build, run under `weston(headless) ← driftwm 0.21.1`) | one process, three `gtk::Window`s: `app_id` `driftwm.desktop` → **`is_widget: true`**, `driftwm.desktop.dialog` and `driftwm.desktop.menu` → **`is_widget: false`** (rules matched exactly as designed); **0.00 % CPU over 12 s idle** (`/proc/<pid>/stat`), **38.9 MB RSS**, 5 threads, 674 KB binary |
+| **GTK4 API surface** (`gdk4 0.11`, `gtk4 0.11`) | `gdk::Toplevel::begin_move` (C `gdk_toplevel_begin_move`, exported by `libgtk-4.so`) → `xdg_toplevel::move`; `Window::builder().decorated(false)`; `gdk::ContentProvider::for_bytes("<any mime>", …)` / `for_value(strv)` / `new_union(…)`; `gdk::Clipboard::read_async`; `gtk::DragSource::connect_prepare → Option<ContentProvider>` + `connect_drag_begin`; `gtk::Popover::{popup, set_autohide, connect_closed}`; `glib::MainContext::invoke` (cross-thread hop onto the UI loop) |
+| **app_id mechanism** | GTK derives the Wayland app_id from the *process* (GApplication id, else `prgname`) at map time. `gdk_wayland_toplevel_set_application_id` exists in the C library but is not bound by gdk4-sys and is overridden at map — **[measured]** the working recipe is `glib::set_prgname(id)` → `WidgetExt::realize` → `present()`, restored afterwards |
+| **cxx-Qt, for the record** | rustc 1.95.0 rejects `include!` in `extern` blocks in editions 2018/2021/2024; `cxx-qt-gen/src/writer/rust/mod.rs:68` emits `include ! (< QtCore / QObject >);` inside `unsafe extern "C++"` in *every* bridge — still true on master `9d542a1` (2026-12-02). Plain `cxx` 1.0.205 + Qt 6.11.3 + moc do build here, so Qt remains the fallback (R2 §16), just without Rust-side QObjects |
 
 Unverified items are tagged `SPIKE`; a milestone settles each one before anything builds on it.
 
@@ -27,21 +34,23 @@ Unverified items are tagged `SPIKE`; a milestone settles each one before anythin
 
 ## 1. Scope
 
-**In**: cxx-Qt (C++ widget shell, Rust logic) • zbus for portals/`FileManager1` **and** a new
-`org.driftwm.Desktop` service • native driftwm IPC client (no subprocesses in the app) •
-compositor-driven dragging with position saved on drag end • config-driven menus (desktop + per-icon)
-with custom commands, nested submenus, icon-size and refresh actions • clipboard **paste onto the
-desktop** for files *and* for text/image, the latter through a KDE-style name dialog, reachable from
-menus **and** IPC • icon windows / dialogs / menu window under three fixed app ids • a headless
-`./debug.sh` compositor harness (§14.1) • Nix flake rewrite, README, docs, CI.
+**In**: gtk4-rs in pure Rust (windows, menus, dialogs, drag, clipboard — no C++, no codegen) •
+zbus for portals/`FileManager1` **and** a new `org.driftwm.Desktop` service • native driftwm IPC
+client (no subprocesses in the app) • compositor-driven dragging with position saved on drag end •
+config-driven menus (desktop + per-icon) with custom commands, nested submenus, icon-size and
+refresh actions • clipboard **paste onto the desktop** for files *and* for text/image, the latter
+through a KDE-style name dialog, reachable from menus **and** IPC • icon windows / dialogs / menu
+surface under three fixed app ids • a headless `./debug.sh` compositor harness (§14.1) • Nix flake
+rewrite, README, docs, CI.
 
-**Out** (§17): wallpaper layer, launcher editor GUI, drag-onto-trash widget, multi-directory profiles,
-preferences window, GSettings theme autodetection, NDJSON parity socket.
+**Out** (§17): wallpaper layer, launcher editor GUI, drag-onto-trash widget, multi-directory
+profiles, preferences window, GSettings theme autodetection, NDJSON parity socket.
 
-**Explicitly dropped from the earlier draft of this plan** (decided): no state-schema converter, no
-configurable app ids, no `[mouse.on-window]` drag recipe — dragging is initiated by our own windows
-and by nothing else — and no requirement that the Python tree stay runnable during the port;
-`driftwm_desktop/` is deleted in the first commit (git history is the reference, this file is the map).
+**Explicitly dropped** (decided, no revisit): cxx-Qt and any C++ UI layer (§0,
+`docs/gui-framework.md`); egui/eframe and iced (no drag source, text-only clipboard); a state-schema
+converter; configurable app ids; a `[mouse.on-window]` drag recipe — dragging is initiated by our own
+windows and by nothing else; keeping the Python tree runnable (`driftwm_desktop/` is deleted in the
+first commit — git history is the reference, this file is the map).
 
 ---
 
@@ -51,7 +60,7 @@ Everything that existed because widgets used to be nailed to the canvas.
 
 | Removed | Python today | Replacement |
 | --- | --- | --- |
-| Manual drag tracking, delta accumulation, anti-acceleration fixes | `widget.py:mousePressEvent/mouseMoveEvent/mouseReleaseEvent` (~100 LoC) | one `start_system_move()` call |
+| Manual drag tracking, delta accumulation, anti-acceleration fixes | `widget.py:mousePressEvent/mouseMoveEvent/mouseReleaseEvent` (~100 LoC) | one `begin_move()` call (§5.2) |
 | Zoom/scale compensation ("1 surface px == 1 canvas unit") | `widget.py:206-235`, commits `2335816`, `6a2ab22`, `77168b1` | compositor maps pointer→canvas |
 | Per-motion `Popen("driftwm msg move …")` | `driftwm.py:move_window_async` | nothing — compositor owns the drag |
 | Neighbour/cluster snapping logic and its tests | (never ours) | compositor-side, untouched |
@@ -60,12 +69,14 @@ Everything that existed because widgets used to be nailed to the canvas.
 | `driftwm` binary as an app runtime dependency | `driftwm.py:shutil.which` | raw socket client (`driftwm msg` stays available for *user-configured* menu commands) |
 | Cross-process `--reset` via state-file watching | `manager.py:_on_file_changed` | D-Bus method call (§10) |
 | `QFile::moveToTrash`/`gio trash`/`kioclient` ladder | `actions.py:move_to_trash` | `trash` crate (FDO trash spec) |
-| `configparser` + `shlex` .desktop parsing | `parser.py:120-190` | `freedesktop-desktop-entry` |
+| `configparser` + `shlex` .desktop parsing | `parser.py:120-190` | `gio::DesktopAppInfo` (+ `gio::AppInfo` for the open-with list) |
 | `dbus-python` portal call | `actions.py:open_with` | zbus proxy |
-| v1 state file tolerance, `.desktop`-doubled app id hack | `state.py`, `config.py` | schema v2 only; Qt 6 sets app_id verbatim |
+| PyQt5 + Qt5 Wayland, and the `.desktop`-doubled app id hack | `widget.py`, `config.py` | GTK4 in Rust; per-window app id via the guard in §7 |
+| v1 state file tolerance | `state.py` | schema v2 only |
 | `desktop_launchers.py` + `driftwm-desktop` python wrappers | root | cargo binary |
 
-Net: ~700 LoC of gesture/IPC plumbing collapses to ~150 LoC of position syncing.
+Net: ~700 LoC of gesture/IPC plumbing collapses to ~150 LoC of position syncing, and the whole
+program is one language.
 
 ---
 
@@ -76,173 +87,286 @@ Net: ~700 LoC of gesture/IPC plumbing collapses to ~150 LoC of position syncing.
                     │ widget = "movable": icons are canvas furniture that can be moved.      │
                     │ drag / gesture / nudge / msg move → canvas position (Y-up, frame centre)│
                     └───────▲──────────────────────────────────────────────▲─────────────────┘
-        startSystemMove()   │                       NDJSON: State / Subscribe / Cursor / Move
-        (xdg_toplevel.move) │                                                │
-┌───────────────────────────┴──────────┐          ┌───────────────────────────┴──────────────┐
-│ C++ shell (cpp/) — mechanism only    │          │ driftwm client (Rust thread)             │
-│ IconWindow, MenuWindow, dialogs,     │◄─cxx-qt─►│ • one-shot requests (own connection)     │
-│ QDrag, QClipboard, QMimeDatabase,    │  bridge  │ • long-lived subscriber                  │
-│ QIcon::fromTheme, QFontMetrics       │          │ • never writes geometry under a live drag │
-└───────────────────────▲──────────────┘          └───────────┬──────────────────────────────┘
-                        │ Qt main thread                      │ StateInfo snapshots
-      ┌─────────────────┴──────────────────────────────────────▼─────────────────┐
-      │ Rust core: app · item store · position store · grid · sizes · menus      │
-      │ menu/spec.rs (TOML) · menu/builtin.rs (action registry) · dynamic menus │
-      │ fs/actions · fs/watcher · i18n · config · driftwm-actions-via-exec       │
-      └────────▲──────────────────────────────────────────────▲──────────────────┘
-               │ commands/events (mpsc + QSocketNotifier)      │
-   ┌───────────┴───────────────┐         ┌────────────────────┴────────────────────┐
-   │ zbus thread (zruntime)    │         │ org.driftwm.Desktop — our own IPC       │
-   │ portal OpenURI(ask=true), │         │ name ownership = single instance        │
-   │ FileManager1.Show*        │         │ ⇄ CLI subcommands / driftwm `exec` bind │
-   └───────────────────────────┘         └─────────────────────────────────────────┘
+   begin_move()             │                       NDJSON: State / Subscribe / Cursor / Move
+ (xdg_toplevel.move)        │                                                │
+┌───────────────────────────┴──────────────┐        ┌───────────────────────────┴──────────────┐
+│ GTK main context (glib)                  │        │ driftwm client (Rust thread)             │
+│ icon windows · popover menus · dialogs · │        │ • one-shot requests (own connection)     │
+│ DragSource · Clipboard · IconTheme ·     │◄──────►│ • long-lived subscriber                  │
+│ Pango metrics — all Rust, no C++         │ invoke │ • never writes geometry under a live drag │
+└───────────────────────▲──────────────────┘        └───────────┬──────────────────────────────┘
+                        │                                        │ StateInfo snapshots
+      ┌─────────────────┴────────────────────────────────────────▼────────────────┐
+      │ Rust core: app · item store · position store · grid · sizes · menus       │
+      │ config/menu_spec (TOML) · menu/builtin (action registry) · menu/dynamic   │
+      │ fs/actions · fs/paste · fs/watcher · i18n · driftwm-actions-via-exec      │
+      └────────▲────────────────────────────────────────▲─────────────────────────┘
+               │ glib::MainContext::invoke              │
+   ┌───────────┴───────────────┐         ┌──────────────┴──────────────────────┐
+   │ zbus thread (zruntime)    │         │ org.driftwm.Desktop — our own IPC   │
+   │ portal OpenURI(ask=true), │         │ name ownership = single instance    │
+   │ FileManager1.Show*        │         │ ⇄ CLI subcommands / driftwm `exec`  │
+   └───────────────────────────┘         └─────────────────────────────────────┘
 ```
 
 ### 3.1 Repository layout
 
 ```
-Cargo.toml  Cargo.lock  build.rs                 # cxx-qt-build drives codegen + C++ compile
-assets/menu.default.toml                         # compiled-in default menus (§9.5, §9.6)
-assets/locales/{en,pl}.json                      # UI strings, JSON catalogues kept
+Cargo.toml  Cargo.lock          # no build.rs: gtk4-rs needs pkg-config only
+assets/menu.default.toml        # compiled-in default menus (§9.5, §9.6)
+assets/locales/{en,pl}.json     # UI strings, JSON catalogues kept
 src/
   main.rs cli.rs app.rs error.rs
   config/
-    mod.rs                                       # TOML: [desktop], [grid], [menu] settings
-    menu_spec.rs                                 # Menu/Item deserialisation + validation + cycles
-    default.rs                                   # include_str!("../../assets/menu.default.toml")
+    mod.rs                      # TOML: [desktop], [grid], [menu] settings
+    menu_spec.rs                # Menu/Item deserialisation + validation + cycles
+    default.rs                  # include_str!("../../assets/menu.default.toml")
   driftwm/
-    protocol.rs                                  # vendored wire types (SPDX header + rev comment)
-    client.rs subscriber.rs                      # NDJSON client, subscribe loop, classified retry
+    protocol.rs                 # vendored wire types (SPDX header + rev comment)
+    client.rs subscriber.rs     # NDJSON client, subscribe loop, classified retry
   model/
-    item.rs store.rs                             # DesktopItem, scan/diff, name → window
-    position.rs grid.rs                          # PositionStore (schema v2), camera grid maths
-    size.rs                                      # icon size presets + per-item overrides
-    entry.rs mime.rs                             # .desktop parsing, MIME→icon-name candidate chains
+    item.rs store.rs            # DesktopItem, scan/diff, name → window
+    position.rs grid.rs         # PositionStore (schema v2), camera grid maths
+    size.rs                     # icon size presets + per-item overrides
+    entry.rs mime.rs            # gio::DesktopAppInfo + actions, MIME→icon-name chains
   menu/
-    mod.rs                                       # MenuEntry tree builder (spec + context → entries)
-    builtin.rs                                   # action registry (fixed ids → handler)
-    dynamic.rs                                   # submenus: applications, open_with, icon_size…
-    exec.rs                                      # placeholder expansion, sh -c / argv spawn
-  fs/actions.rs watcher.rs                       # launch/trash/delete/rename/copy/paste, inotify
+    mod.rs                      # MenuEntry tree builder (spec + context → entries)
+    render.rs                   # Vec<MenuEntry> → gio::Menu + SimpleActionGroup (D7)
+    builtin.rs                  # action registry (fixed ids → handler)
+    dynamic.rs                  # submenus: applications, open_with, icon_size…
+    exec.rs                     # placeholder expansion, sh -c / argv spawn
+  fs/
+    actions.rs                  # launch/trash/delete/rename/properties/reveal/terminal
+    paste.rs                    # clipboard → desktop (§6.1)
+    clip.rs                     # content providers: copy/cut payloads, uri-list, image
+    watcher.rs                  # notify (inotify) → diff events
   ipc/
-    service.rs command.rs                        # org.driftwm.Desktop, shared Command enum
+    service.rs command.rs       # org.driftwm.Desktop, shared Command enum
   ui/
-    bridge.rs icon_window.rs menus.rs dialogs.rs i18n.rs
-cpp/
-  iconwindow.{h,cpp} menuwindow.{h,cpp}          # QWidget shells, hover paint, QMenu/submenu
-  dialogs.{h,cpp} drag.{h,cpp} qtutil.{h,cpp}    # dialogs, QDrag+QMimeData, theme/MIME/clipboard
+    mod.rs                      # gtk::init, AppIdGuard, main-context bridge, quit
+    icon_window.rs              # the per-icon gtk::Window
+    menus.rs                    # PopoverMenu popup + free-window fallback (D7)
+    dialogs.rs                  # rename / confirm / save-as / app chooser / properties
+    i18n.rs                     # JSON catalogues, {key} substitution
 tests/
-  fixtures/*.json fake_compositor.rs             # §14.2 scripted driftwm IPC server
-  live_compositor.rs                             # #[ignore]d, needs a real driftwm session
-config.example.toml                              # documented example, same shape as the default
-debug.sh                                         # §14.1: weston(headless) ← driftwm ← app harness
-debug/driftwm.toml                               # the exact rules we document, used by the harness
-package.nix flake.nix docs/{configuration.md,window-rules.md,ipc.md,development.md}
+  fixtures/*.json fake_compositor.rs   # §14.2 scripted driftwm IPC server
+  live_compositor.rs                   # #[ignore]d, needs a real driftwm session
+config.example.toml
+debug.sh                               # §14.1: weston(headless) ← driftwm ← app harness
+debug/driftwm.toml                     # the exact rules we document, used by the harness
+package.nix flake.nix docs/{configuration.md,window-rules.md,ipc.md,development.md,gui-framework.md}
 ```
+
+No `cpp/`, no `build.rs`, no moc, no codegen step: `cargo build` is the whole build.
 
 ---
 
-## 4. cxx-Qt decisions
+## 4. GTK 4 decisions
 
-Qt **6.11.3**, rustc **1.95.0**, cxx-qt **0.10.0** from crates.io (absent from nixpkgs).
+GTK **4.22.5** (nixpkgs), gtk4-rs **0.11** with the `v4_14` feature (whatever the API we use needs),
+rustc **1.95.0**. Measured numbers behind these choices are in §0 and `docs/gui-framework.md`.
 
-### 4.1 D1 — C++ widget shell, Rust brain
+### D1 — GTK in Rust, mechanism still separated from policy
 
-cxx-qt wraps QtCore/QtGui/QtQuick/QML and marks QWidgets "limited": no `QMenu`, `QDrag`,
-`QInputDialog`, or graphics effects in Rust — exactly what this app is made of. So:
-
-* **C++ (`cpp/`)**: the only QtWidgets code. Mechanism, zero policy: layout, hover paint, menu
-  rendering, dialogs, `QDrag`, clipboard, theme/MIME/metric lookups.
-* **Rust (`src/`)**: every decision — what exists, where it sits, what a click means, what a menu
-  contains.
+The C++/Rust split in the earlier revision existed only because Qt's widgets were unreachable from
+Rust. With gtk4-rs that constraint is gone, so the split becomes a module boundary inside Rust:
+`ui/` touches widgets and nothing else; everything that *decides* lives in `model/`, `menu/`, `fs/`,
+`ipc/`, `config/` and is unit-testable without a display.
 
 ```rust
-// src/ui/bridge.rs — SKETCH; exact cxx-qt 0.10 macro shape confirmed in M0 against the book.
-// One cxx-qt QObject controller in Rust (signals + invokables) + a plain cxx interface over the
-// opaque C++ widget shell. Signals flow Rust→C++, intents flow C++→Rust. No shared mutable state.
-#[cxx_qt::cxxbridge(name = "IconController")]
-mod ffi {
-    struct ItemView {
-        id: i64, name: String, label: String, title: String,
-        icon_candidates: Vec<String>,   // fallback chain, best first
-        pixmap_png: Vec<u8>,            // pre-resolved icon; empty → C++ theme lookup
-        width: i32, height: i32, hovered: bool,
-    }
-    struct MenuEntry {                  // flat, depth-tagged; nested menus included (§9.1)
-        path: Vec<i32>, label: String, icon: String, enabled: bool,
-        checked: bool, is_separator: bool, has_submenu: bool, token: i64,
-    }
-    struct ClipKind {                   // clipboard snapshot; exactly one payload is non-empty
-        kind: String,                   // "uri" | "text" | "image" | "none"
-        mime: String, uris: Vec<String>, text: String, bytes: Vec<u8>,
-    }
-    extern "Rust" {
-        type Controller;
-        fn clicked(self: &mut Controller, id: i64);
-        fn double_clicked(self: &mut Controller, id: i64);
-        fn context_menu(self: &mut Controller, id: i64, sx: i32, sy: i32);
-        fn drag_begin(self: &mut Controller, id: i64);      // before startSystemMove()
-        fn menu_invoked(self: &mut Controller, token: i64);
-        fn position_dirty(self: &mut Controller, id: i64);  // drag end / external move
-    }
-    extern "C++" {
-        type IconWindow;                                    // C++ QWidget subclass
-        fn show(self: Pin<&mut IconWindow>);
-        fn close(self: Pin<&mut IconWindow>);
-        fn apply(self: Pin<&mut IconWindow>, v: &ItemView);
-        fn set_app_id(id: &str);                            // QGuiApplication::setDesktopFileName
-        fn start_system_move(w: Pin<&mut IconWindow>) -> bool;
-        fn start_file_drag(w: Pin<&mut IconWindow>, uri: &str);
-        fn popup_menu(anchor: Pin<&mut IconWindow>, entries: &[MenuEntry], x: i32, y: i32);
-        fn popup_menu_free(entries: &[MenuEntry], x: i32, y: i32) -> bool;   // fallback shell, §9.7
-        fn ask_text(title: &str, prompt: &str, current: &str) -> String;
-        fn confirm(title: &str, body: &str, danger: bool) -> bool;
-        fn choose_app(title: &str, apps: &[AppEntry]) -> String;
-        fn mime_for(path: &str) -> MimeInfo;
-        fn icon_png(candidates: &[String], px: i32) -> Vec<u8>;
-        fn clipboard_set(uris: &[String], cut: bool);   // text/uri-list + gnome-copied-files
-        fn clipboard_probe() -> ClipKind;               // kind/mime/payload, drives §6.1
-        fn ask_save_name(title: &str, suggested: &str) -> String;   // text/image paste dialog
-        fn text_metrics(label: &str, px: i32) -> [i32; 2];
-    }
+// src/ui/mod.rs — the whole UI contract of the core, no widget types leak out of ui/.
+pub trait UiHandle: Send + Sync + 'static {
+    fn apply(&self, view: ItemView);                    // create-or-update an icon window
+    fn close(&self, id: ItemId);
+    fn set_hovered(&self, id: ItemId, hovered: bool);
+    fn popup_desktop_menu(&self, ctx: MenuContext);     // D7: popover at the cursor
+    fn popup_icon_menu(&self, id: ItemId, ctx: MenuContext);
+    fn ask_text(&self, req: AskText) -> oneshot::Receiver<Option<String>>;
+    fn confirm(&self, req: Confirm) -> oneshot::Receiver<bool>;
+    fn choose_app(&self, req: ChooseApp) -> oneshot::Receiver<Option<AppId>>;
+    fn toast(&self, msg: String);                       // transient status, no modal
+    fn quit(&self);
+}
+
+// Events the widgets send back — the only way into the core.
+pub enum UiEvent {
+    Activated { id: ItemId, double: bool },
+    ContextMenu { id: Option<ItemId>, screen: (i32, i32) },
+    DragBegin { id: ItemId },                            // before begin_move()
+    MenuInvoked { token: MenuToken },
+    MoveGrabbed { id: ItemId },                          // begin_move() accepted
+    DialogAnswered { id: DialogId, answer: DialogAnswer },
 }
 ```
 
-`IconWindow` is one `QWidget` per icon: `Qt::FramelessWindowHint | Qt::Window`,
-`WA_TranslucentBackground`, ARGB format, `QVBoxLayout` of icon `QLabel` + label `QLabel` (both
-`WA_TransparentForMouseEvents`), `QGraphicsDropShadowEffect` on the text, fixed size (min == max) so
-compositor resize margins can't fatten an icon, hover highlight from `QPalette::Highlight`.
+Every `UiHandle` method hops onto the GLib main context (`glib::MainContext::invoke`, verified
+present in glib-rs) so no thread but the UI thread touches a widget. Events come back over an
+`mpsc::Sender<UiEvent>`; the core never holds a widget reference — windows are addressed by
+`ItemId`/`DialogId`, and `ui/` keeps the `HashMap<ItemId, gtk::Window>`.
 
-### 4.2 D2 — `CxxQtBuilder` in `build.rs`, CMake as fallback
+**Idle behaviour is a design requirement, not an optimisation.** GLib's main loop blocks in `poll()`
+until an event arrives: measured **0.00 % CPU over 12 s** with three windows mapped. Therefore no
+timers that tick while nothing happens (§5.2's debounce timers are `glib::Timeout` sources created
+on demand and destroyed when they fire — no polling loop, no 16 ms heartbeat).
 
-```rust
-// build.rs
-fn main() {
-    cxx_qt_build::CxxQtBuilder::new()
-        .qt_module("Gui").qt_module("Widgets")
-        .file("src/ui/bridge.rs")
-        .cpp_paths(["cpp"])
-        .build();
-}
+### D2 — build with cargo, discover GTK with pkg-config
+
+```nix
+nativeBuildInputs = [ pkg-config wrapGAppsHook4 gobject-introspection ];
+buildInputs       = [ gtk4 librsvg hicolor-icon-theme adwaita-icon-theme ];
+# gtk4-rs links through pkg-config only: no qmake, no cmake, no moc, no cxx codegen.
 ```
 
-Cargo-first keeps `buildRustPackage`/crane, `cargo test`, `clippy`, and `rust-analyzer` ordinary. Qt
-discovery goes through qmake, whose nixpkgs wrapper has historically fed cxx-qt paths it mis-parsed
-([KDAB/cxx-qt#590](https://github.com/KDAB/cxx-qt/issues/590),
-[#530](https://github.com/KDAB/cxx-qt/issues/530)) → pin `QMAKE` and `CMAKE_PREFIX_PATH` (§15).
-Fallback if the sandbox fights us: CMake-first with the Rust lib through Corrosion; §3.1 survives
-either way, only `build.rs`/`package.nix` change.
+`cargo test`, `clippy`, `rustfmt` and `rust-analyzer` all work on the real code because there is no
+generated bridge. Tests that need a display run inside the harness (§14); everything else runs
+headless. `GTK_A11Y=none` in the debug harness (atspi has no bus here); production keeps a11y on.
 
-### 4.3 Threads
+### D3 — the icon window
 
-* **Qt main thread** — owns every widget; nothing else touches one.
-* **`driftwm` thread** — subscriber connection + one-shot requests; pushes snapshots, never blocks UI.
-* **`zbus` thread** — `zruntime` (0.2.4, single-threaded) because zbus 6 removed its blocking API;
-  portals and the exported service live here. Escape hatch: pin `zbus = 5` for `zbus::blocking`.
+One `gtk::Window` per item:
+
+```rust
+let w = gtk::Window::builder()
+    .title(&item.name)                 // driftwm's per-window title, used by rules & IPC
+    .decorated(false)                  // no CSD, no titlebar
+    .resizable(false)                  // compositor resize margins can't fatten an icon
+    .build();
+w.set_size_request(width, height);     // both axes, from Pango metrics (§6)
+```
+
+Layout: a vertical `gtk::Box` (icon `gtk::Image` + label `gtk::Label`, `justify=Center`,
+`ellipsize=NONE`, `max_width_chars=-1` so text never truncates) with `set_size_request` on the
+window so the label defines the width. Hover highlight from the theme: add/remove the
+`css-class` `desktop-icon-hover` on the box and ship ~10 lines of CSS with `gtk::CssProvider`
+(priority `FALLBACK`) so the *user's* theme still supplies colours.
+
+Input: one `gtk::GestureDrag` (threshold from `[desktop] drag_threshold_px`) for the move grab, one
+`gtk::GestureClick` for press/release/right-click, and `gtk::EventControllerMotion` for hover —
+the gesture pair is what keeps click, double-click (`is_triplet` / our own `launch_debounce_ms`)
+and drag mutually exclusive without hand-written state.
+
+### D4 — app ids: one guard, three fixed values
+
+Window-rule booleans are sticky-on, so a dialog can never be "un-widgeted" by a second rule — it
+needs a different app_id. GTK derives the Wayland app_id from the **process** at map time, so the
+guard names the process per window, around realize:
+
+| Kind | app_id (hard-coded, not configurable) | Behaviour |
+| --- | --- | --- |
+| Desktop icons | `driftwm.desktop` | matches the user's `widget = "movable"` rule |
+| Dialogs (rename, confirm, chooser) | `driftwm.desktop.dialog` | ordinary window: title bar, focus, above, in Alt-Tab |
+| Menu window (D7 fallback) | `driftwm.desktop.menu` | focusable, closes on focus-out/Escape/click-away |
+
+```rust
+/// RAII: GTK fixes a surface's app_id from prgname when the surface is created,
+/// so we name the process only for the duration of realize+present. [measured]
+pub struct AppIdGuard { previous: Option<String> }
+
+impl AppIdGuard {
+    pub fn new(id: &'static str) -> Self {
+        let previous = glib::get_prgname().map(|s| s.to_string());
+        glib::set_prgname(Some(id));
+        Self { previous }
+    }
+}
+impl Drop for AppIdGuard {
+    fn drop(&mut self) { glib::set_prgname(self.previous.as_deref()); }
+}
+
+// usage — order matters: realize creates the wl_surface, present maps it.
+let _guard = AppIdGuard::new(AppId::DIALOG.id());
+gtk::WidgetExt::realize(&window);
+window.present();
+```
+
+`gdk_wayland_toplevel_set_application_id` is exported by `libgtk-4.so` but returns void and GTK
+overwrites the value at map — measured. The guard is therefore the mechanism, and `doctor` (§10)
+re-asserts all three ids through `driftwm msg state` forever after, so a GTK change that breaks it
+fails loudly instead of silently turning dialogs into unmovable canvas furniture.
+
+Our own window filter is `app_id == "driftwm.desktop" && is_widget && pid == std::process::id()`
+(`WindowInfo.pid` comes from socket credentials) — never `starts_with`.
+
+### D5 — threads
+
+* **GTK main context** — owns every widget; nothing else touches one.
+* **`driftwm` thread** — subscriber connection + one-shot requests; pushes snapshots into the core.
+* **`zbus` thread** — its own runtime (`zruntime` 0.2.4, single-threaded, because zbus 6 removed the
+  blocking API); portals and the exported `org.driftwm.Desktop` service live here.
 * **`watcher` thread** — `notify` inotify.
-* Back into the UI loop: mpsc drained by a `QSocketNotifier` on an `eventfd` (fallback 16 ms
-  `QTimer`), running boxed closures on the main thread — same shape as cxx-qt's `demo_threading`.
+* **Into the UI loop** — `glib::MainContext::invoke(f)` (thread-safe, wakes the loop, runs `f` on the
+  UI context). No eventfd, no `QSocketNotifier` equivalent, no timer polling.
 * Menu `exec` commands: `spawn`ed detached (`sh -c`), never awaited; failure logged with the command.
+* Async work (clipboard reads, paste, trash, portals) uses `glib::MainContext` task APIs or the
+  worker threads above; the UI thread never blocks on I/O.
+
+### D6 — clipboard and drag: content providers, not MIME ladders
+
+GDK's content providers are the analogue of a MIME-data container, and they do accept arbitrary MIME
+types — this is what makes §6.1 possible at all:
+
+| need | GTK4 API |
+| --- | --- |
+| offer a file list with the KDE cut flag | `ContentProvider::new_union(&[ ContentProvider::for_value(&strv /*text/uri-list*/), ContentProvider::for_bytes("x-special/gnome-copied-files", b"copy:file:///a\n") ])`, then `gdk::Clipboard::set_content(&provider)` |
+| read whatever the clipboard holds | `clipboard.content()` → `formats()` (probe) → `clipboard.read_async(&["x-special/gnome-copied-files"], …)` / `read_value_async::<Vec<String>>()` / `read_async(&["image/png"], …)` |
+| drag URIs out (acceptance #6) | `gtk::DragSource` on the icon window: `connect_prepare → Some(ContentProvider::for_value(&strv))`, `set_actions(COPY \| LINK)`, `connect_drag_begin` to set the drag icon (`set_icon`) |
+| drop onto the desktop window (if any) | `gtk::DropTarget` for `text/uri-list` |
+| text/image to and from | `ContentProvider::for_bytes("image/png", …)`, `for_value(&glib::GString)` |
+
+`SPIKE (M6)`: verify `x-special/gnome-copied-files` and `text/uri-list` round-trip against Dolphin
+and Nautilus (offered *and* consumed), and that a screenshot tool's `image/png` offer is readable
+through `read_async`. Fallback if GTK's built-in (de)serializers fight us: implement the
+`ContentSerialize`/`ContentDeserialize` traits by hand, or drive the clipboard through
+`wl-clipboard-rs`/`wayland-client` on the same display connection.
+
+### D7 — menus: `gio::Menu` model + `gtk::PopoverMenu`, free-window fallback
+
+`GtkModelButton` is not bound in gtk4-rs 0.11, so menus are built the way GTK wants them: a **menu
+model** plus a **scoped action group**. That fits this plan exactly, because menu content is already
+data (§9) — the engine flattens the spec to `Vec<MenuEntry>` (pure Rust, unit-tested) and then:
+
+```rust
+// src/menu/render.rs — one gio::MenuItem per MenuEntry, no widget code involved.
+let item = gio::MenuItem::new(Some(&entry.label), Some(&action_name));
+item.set_icon(Some(&gio::ThemedIcon::new(&entry.icon_name)));   // §9.2 `icon`
+item.set_submenu(Some(&submodel));                              // nested (§9.1/§9.5)
+// visibility & sensitivity ride on the action, which is what PopoverMenu renders:
+// hidden-when="no-action" / "action-disabled", radio/check marks from action state.
+let action = gio::SimpleAction::new_stateful(&action_name, None, &token_variant);
+action.set_enabled(entry.enabled);                              // greyed out, not hidden
+action.connect_activate(clone!(tx => move |_, _| tx.send(UiEvent::MenuInvoked { token }).ok()));
+```
+
+Radio icon-size entries use stateful actions with a target value (§6), so the check mark is the
+theme's business, not ours. Separators are `gio::Menu::append_section`. Headers are labels with no
+action (`"label"` only, which `PopoverMenu` renders as a section heading).
+
+* **Per-icon menu** — `gtk::PopoverMenu` parented to the icon window, `popup_at_widget` with
+  `POINT_LEFT`/`ALIGN_START`; a real press and serial exist there.
+* **Desktop (canvas) menu** — the canvas has no seat grab and no widget of ours, so the menu opens
+  from a 1×1 helper surface parked at the requested canvas point. On Wayland a `Gtk::Popover` is an
+  `xdg_popup`, which driftwm already tracks for dismissal (`handlers/xdg_shell.rs:691`);
+  `set_autohide(true)` gives Escape/focus-out/click-away for free.
+* **SPIKE (M4)**: confirm the anchored popover is placed where the cursor was (not at 0,0 and not
+  clipped) and auto-closes without a grab under headless driftwm. If it mis-places, clips or never
+  closes, the same `Vec<MenuEntry>` drops into the `driftwm.desktop.menu` real-window shell
+  (`ui/menus.rs::popup_free`) — a presentation swap only, no engine change.
+
+### D8 — icons, MIME, text metrics
+
+* Icon candidates per item (§12 "MIME-themed icons with fallback chains") are resolved in this order:
+  `.desktop` `Icon=` (themed name or absolute path) → `gio::ContentType::icon()` for the file's MIME →
+  generic per-kind names (`text-x-generic`, `folder`, `image-x-generic`) → `gtk::Image::set_from_icon_name`.
+  Lookup through `gtk::IconTheme::lookup_icon` with `&[&suffix]` chains so `-symbolic` and size
+  variants are considered; missing icons log once per name, not per frame.
+* SVG comes through librsvg (a GTK build dependency); Nix must ship the pixbuf loader cache —
+  `wrapGAppsHook4` + `librsvg` do that (§15).
+* Sizes: `gtk::Image::set_pixel_size(px)` for the four presets (§6), no re-encoding.
+* Metrics: Pango (`pango::Layout` from the widget's pango context → `pixel_size()`) to size the
+  window from the label; theme fonts come from the user's GTK settings, so label metrics follow the
+  theme without us configuring anything.
+* MIME for `Open With`: `gio::ContentType::guess` + `gio::AppInfo::all()` filtered by
+  `supported_types()`, with `gio::AppInfo::launch_uris` as the local fallback behind the portal.
 
 ---
 
@@ -273,18 +397,29 @@ behaviour we want and needs no binding at all. `driftwm-desktop doctor` prints t
 flags deviations (stale `widget = true`, rule matched by glob so broadly it catches dialogs, missing
 autostart).
 
-### 5.2 D3 — the whole drag protocol in four steps
+### 5.2 D9 — the whole drag protocol in four steps
 
-1. `mousePressEvent` — remember press position, that's all.
-2. `mouseMoveEvent` past `drag_threshold_px` (default 4) → `start_system_move()`. Qt 6.9 sends
-   `xdg_toplevel::move` with the last input serial; driftwm's `move_request` bails **only** for
-   immovable widgets (`handlers/xdg_shell.rs:452`), so a `widget = "movable"` icon enters the
-   compositor's move grab. `check_grab` only checks the grab belongs to our client, which the press
-   guarantees. Threshold (rather than press-time) keeps click and double-click reaching us: a grab
-   started on press would swallow the release and break launch-on-double-click.
+1. **press** — `GestureClick::pressed` records the position and the button; nothing else.
+2. **motion past threshold** — `GestureDrag::drag_begin` (GTK applies its own drag threshold; we
+   tune it with `[desktop] drag_threshold_px`) → `UiEvent::DragBegin` → `begin_move()`:
+
+```rust
+// src/ui/icon_window.rs — hand the pointer to the compositor, then let go completely.
+if let (Some(seat), Some(ptr)) = (display.default_seat(), display.default_seat().and_then(|s| s.pointer())) {
+    if let Ok(toplevel) = window.surface().and_then(|s| s.downcast::<gdk::Toplevel>().ok()) {
+        toplevel.begin_move(&ptr, 1 /* left */, 0.0, 0.0, gtk::gdk::CURRENT_TIME);
+    }
+}
+```
+
+   `begin_move` sends `xdg_toplevel::move` with the last input serial; driftwm's `move_request` bails
+   **only** for immovable widgets (`handlers/xdg_shell.rs:452`), so a `widget = "movable"` icon
+   enters the compositor's move grab. `check_grab` only checks the grab belongs to our client, which
+   the press guarantees. Threshold-based (rather than press-time) keeps click and double-click
+   reaching us: a grab started on press would swallow the release and break launch-on-double-click.
 3. **driftwm does everything else** — pointer→canvas mapping at any zoom, the actual move, widget↔widget
-   snapping, cluster carry-along, the settle animation. We compute nothing and hold nothing; during the
-   grab the client gets no motion events at all.
+   snapping, cluster carry-along, the settle animation. We compute nothing and hold nothing; during
+   the grab the client gets no motion events at all.
 4. On drag end we only *observe*: the subscription stream reports the window at frame rate; when a
    tracked id is quiet for `commit_idle_ms` (default 200) we read the final position once
    (`Request::Move { window: Id, to: None }`) and store it. No release-event assumption — during a
@@ -308,8 +443,8 @@ mutating D-Bus method.
   Therefore: never write geometry for an item that moved in the last 250 ms of stream.
 * Refusals are classified — `not on screen yet` → next snapshot; `interactive move` → backoff
   (3 tries: 150/300/600 ms); anything else → one `WARN`. Never per-frame spam.
-* Widgets never enter driftwm's session store, so **our state file is the only durability layer** for
-  icon positions.
+* Widgets never enter driftwm's session store, so **our state file is the only durability layer**
+  for icon positions.
 
 ### 5.4 Coordinates, settled once
 
@@ -327,17 +462,19 @@ driftwm reports and accepts the **visible frame centre**, **Y-up**, in canvas un
 
 **Sizes** (`model/size.rs`), a preset plus per-item overrides, all persisted in schema v2:
 
-| Preset | Icon px | Label px | Window basis |
+| Preset | Icon px | Label scale | Window basis |
 | --- | --- | --- | --- |
-| `sm` | 32 | 10 | `max(icon+20, text+20) × icon+label+margins` |
-| `md` | 48 | 11 | default |
-| `lg` | 72 | 12 | |
-| `xl` | 96 | 13 | optional preset |
+| `sm` | 32 | 0.85 | `max(icon+20, text+20) × icon+label+margins` |
+| `md` | 48 | 1.00 | default |
+| `lg` | 72 | 1.15 | |
+| `xl` | 96 | 1.30 | optional preset |
 
-* Changing size → relabel, recompute size from `QFontMetrics`, `apply()` the new fixed size, write the
-  new frame centre for the same top-left anchor (so the icon doesn't drift), persist.
+* The label font is the theme's, scaled by the preset (`PangoAttributes`/`gtk::CssProvider` on the
+  label, not a hard-coded family), so sizes stay coherent with the user's fonts.
+* Changing size → relabel, remeasure with Pango, `set_size_request` + `queue_resize`, write the new
+  frame centre for the same top-left anchor (so the icon doesn't drift), persist.
 * Reachable three ways, all the same code path: **per-icon menu** submenu `Icon Size ▸`
-  (check-marked radio entries), **desktop menu** applying to all icons, and **IPC**
+  (check-marked radio actions), **desktop menu** applying to all icons, and **IPC**
   (`SetIconSize`, §10) so `driftwm-desktop icon-size lg report.pdf` / `… --all md` work from a binding
   or script.
 * `[desktop] icon_size = "md"` sets the default for items with no override; grid spacing follows the
@@ -365,10 +502,10 @@ D-Bus method, and `driftwm-desktop paste` — so a driftwm keybinding pastes ide
 **The destination is always the desktop directory.** No `--into`: every caller that would want one is
 a file manager that already has its own paste.
 
-What the clipboard holds decides the behaviour; `QClipboard` is read on the Qt thread, never in a
-worker (that is why probing lives on the C++ side):
+What the clipboard holds decides the behaviour. Probing happens on the UI thread (it needs the
+`gdk::Clipboard` for that display) and the copying itself on a worker:
 
-| Clipboard holds | Action |
+| Clipboard offers | Action |
 | --- | --- |
 | `x-special/gnome-copied-files` + `text/uri-list` | copy every URI in; **cut** flag → move. Collisions become `name (2).ext`; pasting a directory into itself is refused with a message, not silently skipped |
 | `image/*` with no source file (screenshot tools, browsers) | KDE-style **save-as dialog** for the filename (suggested `Image.png`, a typed extension honoured), then write the bytes |
@@ -382,27 +519,25 @@ paste came from a keybinding with no pointer grab; a successful paste triggers `
 file gets its icon at once (inotify would catch it either way); `Paste` returns the written paths and
 the CLI exits non-zero when every entry failed.
 
+`SPIKE (M5)`: `x-special/gnome-copied-files` fidelity both ways (D-§0 lists the fallbacks).
+
 ---
 
 ## 7. Windows: three fixed app ids
 
-Window-rule booleans are sticky-on, so a dialog can never be "un-widgeted" by a second rule — it needs
-a different app_id, which Qt 6 hands us per window: `QWaylandWindow::create()` reads
-`QGuiApplication::desktopFileName()` verbatim at surface creation (`qwaylandwindow.cpp:163-164`).
+See D4 for the mechanism and the measurement. Summary:
 
-| Kind | app_id (hard-coded, not configurable) | Behaviour |
+| Kind | app_id | Behaviour |
 | --- | --- | --- |
 | Desktop icons | `driftwm.desktop` | matches the user's `widget = "movable"` rule |
-| Dialogs (rename, confirm, chooser) | `driftwm.desktop.dialog` | ordinary window: title bar, focus, above, in Alt-Tab |
-| Menu window (§9.7) | `driftwm.desktop.menu` | focusable, closes on focus-out/Escape/click-away |
+| Dialogs | `driftwm.desktop.dialog` | ordinary window: title bar, focus, above, in Alt-Tab |
+| Menu window (D7 fallback) | `driftwm.desktop.menu` | focusable, closes on focus-out/Escape/click-away |
 
-* `ui::AppIdGuard` sets the id, forces window-handle creation (`winId()`), restores
-  `driftwm.desktop` on drop — RAII, so no icon can inherit the wrong id and no user setting exists to
-  get wrong.
-* Our own window filter is `app_id == "driftwm.desktop" && is_widget && pid == std::process::id()`
-  (`WindowInfo.pid` comes from socket credentials) — never `starts_with`.
-* The Qt 5 `.desktop`-doubling hack is gone (Qt 6 does no stripping); **M0 asserts** the resulting
-  `app_id` via `driftwm msg state`, and `doctor` re-asserts it forever after.
+* Icons measured `is_widget: true`, dialog and menu `is_widget: false` against a real driftwm.
+* Every window is created through `AppIdGuard`, so no icon can inherit the wrong id and there is no
+  user setting to get wrong.
+* `driftwm-desktop doctor` asserts the three ids via `driftwm msg state` and reports any drift
+  (including a GTK version that changes the app_id source).
 
 ---
 
@@ -462,8 +597,8 @@ their content, order, labels, icons, or actions is hard-coded beyond the ids of 
   (default 4) drops that one item with an error naming its index and path
   (`desktop_menu[7].menu = "nope": unknown menu`), never aborts startup. `config check` prints all of
   them and exits non-zero — the thing to run after editing.
-* Nested menus are flattened into `Vec<MenuEntry>` with a `path` for the C++ shell to rebuild, so menu
-  building is pure Rust and unit-testable.
+* Nested menus are flattened into `Vec<MenuEntry>` with a `path`, then rendered into a `gio::Menu`
+  model (D7), so menu building is pure Rust and unit-testable — no display needed for these tests.
 
 ### 9.2 Item vocabulary
 
@@ -502,7 +637,7 @@ drag_threshold_px = 4
 commit_idle_ms = 200
 save_debounce_ms = 300
 launch_debounce_ms = 800
-show_hidden = false            # dotfiles are skipped like every other desktop; toggle at runtime
+show_hidden = false          # dotfiles are skipped like every other desktop; toggle at runtime
 
 [grid]
 columns = 8
@@ -576,11 +711,12 @@ cwd   = "%desktop"
 
 Provided by `menu/dynamic.rs`, each an ordinary submenu that regenerates on open:
 
-* `apps` — installed `.desktop` entries, from XDG application dirs: `[menu.apps] categories =
-  ["Utility","Development"]`, `limit = 25`, `show_icon = true`, `recent = true` (launch frequency
-  kept in a small `~/.local/state/driftwm-desktop/launches.json`), `filter_key = true` (type-ahead).
-* `open_with` — apps for the target MIME, portal first with in-app chooser data as fallback.
-* `icon_size` — the radio submenu from §6, checked against current state.
+* `apps` — installed `.desktop` entries, from XDG application dirs (`gio::AppInfo::all()`,
+  `should_show()`): `[menu.apps] categories = ["Utility","Development"]`, `limit = 25`,
+  `show_icon = true`, `recent = true` (launch frequency kept in a small
+  `~/.local/state/driftwm-desktop/launches.json`), `filter_key = true` (type-ahead).
+* `open_with` — apps for the target MIME, portal first with `gio::AppInfo` data as fallback.
+* `icon_size` — the radio submenu from §6, checked against current state (stateful actions).
 * `bookmarks`, `desktop_subdirs` — driftwm bookmarks (read through our own `Request::Bookmark`) and
   the desktop's subfolders, so a folder's contents can be launched directly.
 
@@ -634,31 +770,27 @@ Close Widget                  close_widget
 
 Both menus are the *same* engine with a different root (`desktop_menu` / `icon_menu`) plus a
 `when`/`enabled` context, so per-item and desktop menus share validation, i18n and rendering.
-
-**Rendering — decided: anchored `QMenu`, real window as fallback.** Per-icon menus pop from the icon's
-own window, where a real press and serial exist. The canvas menu has no seat grab, so it opens an
-anchored `QMenu` from a 1×1 helper surface parked at the requested canvas point — native theming,
-native submenu handling, native auto-close, and driftwm already tracks popups for dismissal
-(`handlers/xdg_shell.rs:691`). If M4 shows that anchoring mis-places or clips it, or that auto-close
-never fires without a grab, the same `Vec<MenuEntry>` drops into the `driftwm.desktop.menu` real-window
-shell (`popup_menu_free`, §4.1) — a presentation swap only, no engine change. Either way the menu
-closes on Escape, focus-out or a click elsewhere.
+Rendering is `PopoverMenu` + scoped actions (D7) with the `driftwm.desktop.menu` real-window fallback
+behind the same `Vec<MenuEntry>`; either way the menu closes on Escape, focus-out or a click
+elsewhere.
 
 ---
 
 ## 10. Our own IPC (`org.driftwm.Desktop`)
 
-**D6 — zbus session service; name ownership *is* single-instance.**
+**D10 — zbus session service; name ownership *is* single-instance.**
 
 * `org.driftwm.Desktop` @ `/org/driftwm/Desktop`, interface `org.driftwm.Desktop`. Failing to acquire
   the name means an instance is up: the CLI forwards the command and exits. (Replaces the
   state-file-watching `--reset` hack and any `single-instance` crate.)
 * One `Command` enum is the contract for D-Bus, the CLI and (M8) an optional NDJSON socket mirroring
   driftwm's style.
+* Handlers run on the zbus thread and hop onto the UI context with `MainContext::invoke`; anything
+  that answers a caller uses a `oneshot` back to the zbus thread, so no awaited work blocks the UI.
 
 | Method / CLI | Args | Effect |
 | --- | --- | --- |
-| `Menu` / `menu` | `--at cursor\|canvas\|screen`, `x`, `y`, `--target FILE` | open desktop menu (§9.7); `cursor` (default) resolves via `Request::Cursor` |
+| `Menu` / `menu` | `--at cursor\|canvas\|screen`, `x`, `y`, `--target FILE` | open desktop menu (§9.6, rendered per D7); `cursor` (default) resolves via `Request::Cursor` |
 | `Refresh` / `refresh` | — | rescan dir, reload config + locales, re-resolve icons |
 | `Rearrange` / `rearrange` | `--sort name\|type\|none` | re-lay icons on the grid |
 | `ResetGrid` / `reset` | — | forget stored positions, re-grid |
@@ -684,14 +816,15 @@ CLI (clap 4.6): `run` (default) `menu` `refresh` `rearrange` `reset` `restore` `
 `config {init,path,check}` `watch` (headless position tracking, was `--daemon`) `quit`
 `completions <shell>`. **Clean break**: no legacy aliases —
 `--daemon`/`--no-daemon`/`--restore-only`/`--reset-positions` simply disappear, README documents the
-new forms.
+new forms. (`watch` is why GTK must be initialisable without a compositor for CLI subcommands: only
+`run`/`menu`/`paste`-style UI paths call `gtk::init`; the rest stay GTK-free.)
 
 ---
 
 ## 11. State file — schema v2 only
 
-`$XDG_STATE_HOME/driftwm-desktop.json`, atomic temp-file + rename. **No v1 compatibility reader**:
-an unrecognised or missing file starts an empty store (logged at `info`), and positions are rebuilt by
+`$XDG_STATE_HOME/driftwm-desktop.json`, atomic temp-file + rename. **No v1 compatibility reader**: an
+unrecognised or missing file starts an empty store (logged at `info`), and positions are rebuilt by
 the grid on first run.
 
 ```json
@@ -727,13 +860,13 @@ the grid on first run.
 | `driftwm.py` | 102 | `driftwm/{protocol,client,subscriber}.rs` | raw NDJSON (§8), no subprocesses |
 | `state.py` | 48 | `model/position.rs` | schema v2, atomic write, no converter |
 | `manager.py` | 381 | `app.rs`, `model/{store,grid,size}.rs` | spawn/diff/place; settle machine instead of sleeps; the hard-coded "skip dotfiles" rule becomes `[desktop] show_hidden` |
-| `daemon.py` | 162 | `driftwm/subscriber.rs` + `model/position.rs` | thread+lock+timers → one stream consumer with debounce |
-| `widget.py` UI | ~260 | `cpp/iconwindow.cpp`, `ui/icon_window.rs` | layout, hover, metrics, shadow |
-| `widget.py` drag | ~100 | *deleted* | `start_system_move()` (§5.2) |
-| `widget.py` menu | ~110 | `menu/*`, `cpp/menuwindow.cpp` | hard-coded QMenu → config-driven engine |
-| `actions.py` | 274 | `fs/actions.rs`, `ui/dialogs.rs`, `cpp/qtutil.cpp` | `trash`, zbus portals, Qt clipboard |
-| `parser.py` | 207 | `model/{entry,mime}.rs` | `freedesktop-desktop-entry` 0.8.4 + Qt `QMimeDatabase`; icon candidate chain kept |
-| `i18n.py` | 56 | `i18n.rs` | JSON catalogues stay (translation PRs stay trivial); `{key}` substitution |
+| `daemon.py` | 162 | `driftwm/subscriber.rs` + `model/position.rs` | thread+lock+timers → one stream consumer with debounce (no polling loop at all) |
+| `widget.py` UI | ~260 | `ui/icon_window.rs` | `gtk::Window` + `Box` + `Image` + `Label`, gestures, hover css, Pango sizing |
+| `widget.py` drag | ~100 | *deleted* | `begin_move()` (§5.2) |
+| `widget.py` menu | ~110 | `menu/{mod,build,dynamic}.rs`, `ui/menus.rs` | hard-coded `QMenu` → spec-driven `gio::Menu` + `PopoverMenu` |
+| `actions.py` | 274 | `fs/{actions,paste,clip}.rs`, `ui/dialogs.rs` | `trash`, zbus portals, GDK content providers |
+| `parser.py` | 207 | `model/{entry,mime}.rs` | `gio::DesktopAppInfo` (+ actions) and `gio::ContentType`; icon candidate chain kept |
+| `i18n.py` | 56 | `ui/i18n.rs` | JSON catalogues stay (translation PRs stay trivial); `{key}` substitution |
 | `desktop_launchers.py`, wrappers | 28 | deleted | cargo binary |
 
 Behaviour worth keeping: MIME-themed icons with fallback chains, `.desktop` `Actions=`, launch
@@ -747,14 +880,14 @@ change, camera-anchored grid, Ctrl/Shift+drag export to external apps.
 
 | # | Deliverable | Exit criteria | Est |
 | --- | --- | --- | --- |
-| **M0** | Skeleton + harness + Nix + CI | `nix build` → binary; `./debug.sh smoke` boots weston+driftwm and a window of ours shows up with `app_id == "driftwm.desktop"` asserted from `msg state --json` + a screenshot; Python tree deleted; fmt/clippy/tests in `nix flake check` | 2 |
-| **M1** | **SPIKE: client-initiated drag + save** | plain left-drag moves one icon at zoom 0.4/1/2 via `startSystemMove()` (no `alt`), double-click still launches; final position read back and persisted within 300 ms of drag end (asserted with `./debug.sh msg move --id <n>` against the app's own IPC move path, plus a screenshot); press-vs-move-event decision recorded in `docs/development.md`; nothing in the diff computes a coordinate | 1 |
+| **M0** | Skeleton + harness + Nix + CI | `nix build` → binary; `./debug.sh smoke` boots weston+driftwm and one of our windows shows up with `app_id == "driftwm.desktop"`, `is_widget: true` asserted from `msg state --json` + a screenshot; the dialog window asserts `app_id == "driftwm.desktop.dialog"` and `is_widget: false`; Python tree deleted; fmt/clippy/tests in `nix flake check` | 2 |
+| **M1** | **SPIKE: client-initiated drag + save** | plain left-drag moves one icon at zoom 0.4/1/2 via `begin_move()` (no `alt`), double-click still launches; final position read back and persisted within 300 ms of drag end (asserted with `./debug.sh msg move --id <n>` against the app's own IPC move path, plus a screenshot); press-vs-drag gesture decision recorded in `docs/development.md`; nothing in the diff computes a coordinate | 1 |
 | **M2** | driftwm client + fake compositor | protocol serde round-trips vs `tests/fixtures/*.json`; `state/cursor/move/subscribe` pass against `tests/fake_compositor.rs`; classified retry covered by tests | 2 |
-| **M3** | Icons + model | icons for a dir with themed icons and autosized labels, hover, inotify diff, camera-anchored grid, `settle` machine | 3 |
-| **M4** | Position store + sizes | drag/alt-drag/gesture/`msg move` all recorded; boot race impossible; `rearrange`/`reset`/`restore`; icon size presets + per-item override with re-anchor; **anchored-`QMenu` canvas menu verified against headless driftwm, or §9.7's real-window fallback taken and recorded** | 2 |
-| **M5** | Menu engine + config file | TOML menus parsed/validated/hot-reloaded; default asset drives both menus; built-in ids implemented; `exec` with placeholders; `config check`; nested submenus incl. dynamic `apps` | 4 |
-| **M6** | File ops + dialogs | per-icon menu functional end-to-end (launch, actions, open with, cut/copy/paste, rename, trash, delete, properties, reveal, terminal here); dialogs confirmed non-widget | 3 |
-| **M7** | Our IPC + doctor | `org.driftwm.Desktop` callable from CLI; second instance forwards and exits; canvas right-click opens the menu through a driftwm binding; `doctor` + `status` ship | 2 |
+| **M3** | Icons + model | icons for a dir with themed icons and Pango-autosized labels, hover, inotify diff, camera-anchored grid, `settle` machine | 3 |
+| **M4** | Position store + sizes + menu surface | drag/alt-drag/gesture/`msg move` all recorded; boot race impossible; `rearrange`/`reset`/`restore`; icon size presets + per-item override with re-anchor; **anchored `PopoverMenu` verified against headless driftwm (placement + auto-close without a grab), or D7's `driftwm.desktop.menu` fallback taken and recorded** | 2 |
+| **M5** | Menu engine + config file | TOML menus parsed/validated/hot-reloaded; default asset drives both menus; built-in ids implemented; `exec` with placeholders; `config check`; nested submenus incl. dynamic `apps`; **clipboard content providers round-trip `x-special/gnome-copied-files` + `text/uri-list` against a real file manager** | 4 |
+| **M6** | File ops + dialogs | per-icon menu functional end-to-end (launch, actions, open with, cut/copy/paste, rename, trash, delete, properties, reveal, terminal here); dialogs confirmed non-widget (`msg state`); drag-out of a URI into an external app produces `text/uri-list` | 3 |
+| **M7** | Our IPC + doctor | `org.driftwm.Desktop` callable from CLI; second instance forwards and exits; canvas right-click opens the menu through a driftwm binding; `doctor` + `status` ship (doctor asserts ids, socket, config, rule, optional binaries, RSS/CPU sanity) | 2 |
 | **M8** | Docs + polish | README rewritten (`widget = "movable"`, config reference, driftwm binding recipes, menu cookbook), `config.example.toml` complete, locales updated, demo screenshot, `v1.0.0` tag | 2 |
 
 ### 13.1 Acceptance checklist
@@ -776,9 +909,10 @@ change, camera-anchored grid, Ctrl/Shift+drag export to external apps.
 10. `refresh` picks up new/removed/renamed files; `reload window` fixes a stale `.desktop`.
 11. Canvas right-click opens the desktop menu at the click point; Escape/focus-out closes it.
 12. Dialogs have title bars, take focus, appear above windows, and never appear as widgets in
-    `msg state`.
+    `msg state` (three distinct app ids, asserted by `doctor`).
 13. `--lang pl` covers menus, dialogs, and `--help` epilogues; missing keys fall back to English.
-14. Idle CPU ≈ 0 %; no growth over 1000 synthetic state events (fake compositor).
+14. Idle CPU ≈ 0 %; no growth over 1000 synthetic state events (fake compositor). Reference point:
+    the GTK4 probe measured 0.00 % / 38.9 MB with three windows.
 15. Paste: files land in the desktop dir (copy, and move when the clip is cut) with `name (2).ext`
     collision handling; a clipboard image and plain text each prompt **once** for a filename and write
     the right bytes; `driftwm-desktop paste` from a driftwm keybinding behaves identically.
@@ -807,7 +941,7 @@ in this sandbox**: `up` → `state` → `msg camera` → `shot` → `down`.
 | `up` | `weston --backend=headless --renderer=pixman --socket=headless-0`, then `driftwm --backend winit --config debug/driftwm.toml`; writes `debug/run/env` |
 | `app` | starts the app against `debug/desktop` (fixture: `.txt`, `.md`, `.jpg`, a folder, a `.desktop` with two `Actions`, plus `.hidden-dir` to exercise `show_hidden`) |
 | `shot NAME` | weston screenshot → `debug/shots/NAME.png` |
-| `state` / `msg …` | `driftwm msg` against the debug instance — assert widget count, positions, sizes |
+| `state` / `msg …` | `driftwm msg` against the debug instance — assert widget count, positions, sizes, app ids |
 | `menu` / `shell` / `smoke` / `down` / `clean` | open the desktop menu / join the env / full pass / teardown / wipe |
 
 Three things it exists to get right, each learned by running it:
@@ -820,10 +954,13 @@ Three things it exists to get right, each learned by running it:
 * **Version gate.** `up` runs `driftwm --check-config` on a config containing `widget = "movable"` and
   stops with a named cause on a build that lacks PR #349 — released 0.21.1 answers
   `invalid type: string "movable", expected a boolean`, and nothing about dragging is testable there.
-  Verified: the store path now defaulted in `debug.sh` accepts it.
 * **A session bus.** Portals and our own `org.driftwm.Desktop` need one and a headless sandbox has
   none, so the script starts a private `dbus-daemon` and exports its address — which also makes
   single-instance forwarding testable without a desktop session.
+
+GTK-specific environment the harness sets (all learned here): `GSK_RENDERER=cairo` (no GPU: the
+Vulkan/GL renderer probes and warns otherwise), `GTK_A11Y=none` (no atspi bus), `GDK_BACKEND=wayland`
+(never X11), and `XDG_DATA_DIRS` including the icon themes so themed icons resolve.
 
 Reach and limits: everything IPC-driven is fully scriptable (`move`, `resize`, `pin`, `zoom`,
 `camera`, bookmarks → assert on `msg state --json` plus a screenshot), but **pointer input is not**,
@@ -841,15 +978,20 @@ state-machine half of it.
   `windows`); grid maths and Y-up/top-edge conversions; store atomicity + round-trip key preservation;
   `.desktop` parsing (actions, localized names, `%`-codes); menu spec validation (unknown id, cycle,
   depth, bad placeholder); placeholder expansion; debounce and the settle machine on a virtual clock.
+  None of these construct a widget (§D1), so they run in plain `cargo test` with no display.
 * **Property** (`proptest`) — `grid → centre → grid` idempotence; size change keeps the top-left anchor.
-* **Qt side** — `QT_QPA_PLATFORM=offscreen` for anything that must touch `QFontMetrics`/icon loading.
+* **GTK side** — tests that must touch `IconTheme`, Pango metrics or content providers run inside the
+  harness (`eval "$(./debug.sh --print-env)" && cargo test -- --ignored`), which gives them a real
+  Wayland display; nothing pretends an offscreen platform exists.
 * **Live, `#[ignore]`d** (`live_compositor.rs`) — spawn/move/read-back/destroy against real driftwm:
-  `eval "$(./debug.sh --print-env)" && cargo test -- --ignored` runs the whole suite against the
-  headless stack, no monitor required (pointer-driven cases excluded).
-* **`doctor` is a shipped test** — socket reachable, rule present and exact, ids distinct, state file
-  writable, menu config valid, optional binaries present. First thing asked for in bug reports.
+  the same command runs the whole suite against the headless stack, no monitor required
+  (pointer-driven cases excluded).
+* **`doctor` is a shipped test** — socket reachable, rule present and exact, the three app ids distinct
+  and mapped as intended, state file writable, menu config valid, optional binaries present. First
+  thing asked for in bug reports.
 * **CI** (`nix flake check`) — fmt, clippy `-D warnings`, nextest, `cargo doc`, package build, plus a
-  smoke run of `--help`, `config check`, `status` with no compositor (must exit gracefully).
+  smoke run of `--help`, `config check`, `status` with no compositor (must exit gracefully — the CLI
+  paths that do not call `gtk::init`).
 
 ---
 
@@ -858,24 +1000,27 @@ state-machine half of it.
 `rustPlatform.buildRustPackage` (crane if rebuild latency hurts; §3.1 works with both):
 
 ```nix
-nativeBuildInputs = [ cmake pkg-config qt6.qtbase.dev wrapQtAppsHook ];
-buildInputs       = [ qt6.qtbase qt6.qtsvg ];      # qtsvg for SVG theme icons
-QMAKE             = "${qt6.qtbase.dev}/bin/qmake"; # cxx-qt finds Qt via qmake; never let it guess
-CMAKE_PREFIX_PATH = [ qt6.qtbase ];
-QT_QPA_PLATFORM  ?= "offscreen";                   # tests must not need a compositor
-cargoHash         = lib.fakeHash;                  # `nix build` prints the real one
+nativeBuildInputs = [ pkg-config gobject-introspection wrapGAppsHook4 ];
+buildInputs       = [ gtk4 librsvg ];           # librsvg = SVG theme icons
+cargoHash         = lib.fakeHash;               # `nix build` prints the real one
+preCheck          = ''export GDK_BACKEND=wayland GTK_A11Y=none'';
+# No codegen step at all: cargo build is the build. Tests that need a display are #[ignore]d and
+# run inside ./debug.sh (§14.2), so `nix flake check` never wants a compositor.
 ```
 
 * Runtime deps: `xdg-utils` (fallback opener) + icon themes (`hicolor-icon-theme`,
-  `adwaita-icon-theme`). **No** Python/PyQt/Qt5/`dbus-python`/`glib`, and no hard dependency on the
-  `driftwm` binary — user-configured `exec` menu commands may want it, and `doctor` says so.
-* `wrapQtAppsHook` (Qt 6) sets `XDG_DATA_DIRS` for icon themes; set `QT_QPA_PLATFORM=wayland`; install
-  `driftwm-desktop.desktop` so the app id resolves to an icon elsewhere.
+  `adwaita-icon-theme`) + `glib-networking`/dconf only if a theme needs them. **No** Python/PyQt, no
+  Qt, no `dbus-python`, and no hard dependency on the `driftwm` binary — user-configured `exec` menu
+  commands may want it, and `doctor` says so.
+* `wrapGAppsHook4` sets `XDG_DATA_DIRS`, the GDK pixbuf loader path (SVG icons) and the gsettings
+  schema path; set `GDK_BACKEND=wayland` in the wrapper. Install `driftwm-desktop.desktop` so the app
+  id resolves to an icon elsewhere (and so GTK's own app-id → desktop-file lookup succeeds).
 * Data to `$out/share/driftwm-desktop/{locales/*.json,menu.default.toml}` with `include_str!`
   fallbacks, so `cargo run` from a source tree works and locale/menu PRs need no rebuild.
-* Flake: `packages.default`, `apps.default`, `overlays.default`, `checks.{fmt,clippy,test}`,
-  `devShells.default` (rust, cmake, pkg-config, `qt6.qtbase`, `qt6.qtsvg`, adwaita icons, `driftwm`
-  for manual session tests, `cargo-nextest`, `rust-analyzer`, `clang`), `nixosModules.default` with
+* Flake: `packages.default`, `apps.default`, `overlays.default`,
+  `checks.{fmt,clippy,test}`, `devShells.default` (rustc, cargo, pkg-config, `gtk4`, `librsvg`,
+  `hicolor-icon-theme`, `adwaita-icon-theme`, `gsettings-desktop-schemas`, `driftwm` for manual
+  session tests, `weston`, `cargo-nextest`, `rust-analyzer`), `nixosModules.default` with
   `services.driftwm-desktop.{enable,package}` plus a generated note rendering the recommended
   `widget = "movable"` rule (driftwm owns its config; we don't write into it).
 
@@ -885,18 +1030,18 @@ cargoHash         = lib.fakeHash;                  # `nix build` prints the real
 
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
-| `startSystemMove()` serial rejected when called from a move event | drag UX | `check_grab` only validates grab ownership (verified) → M1 confirms live; fallback: call on press + rely on driftwm's own drag threshold, keep double-click via `QApplication::doubleClickInterval` |
-| Canvas menu has no seat grab | desktop menu mis-placed/clipped, or never auto-closes | anchored `QMenu` verified in M4 against headless driftwm; `popup_menu_free` real-window fallback behind the same entry list |
-| cxx-qt + nixpkgs qmake path breakage | build blocked | pin `QMAKE`/`CMAKE_PREFIX_PATH`; Corrosion/CMake fallback; pin cxx-qt 0.10.0 |
-| Qt 6 app_id semantics changed vs the Qt 5 hack we relied on | wrong rules match | M0 asserts via `msg state`; `doctor` re-checks; ids hard-coded |
-| zbus 6 dropped blocking; async↔Qt bridging | complexity, deadlocks | `zruntime` thread, no awaited work on the UI thread; escape hatch `zbus = 5` |
+| GTK changes how it derives the Wayland app_id (today: prgname at map) | wrong rules match, dialogs become unmovable furniture | mechanism is one `AppIdGuard` (D4); `doctor` asserts all three ids via `msg state`; measured on 4.22.5; fallback = hand-written FFI for `gdk_wayland_toplevel_set_application_id` + set it before realize |
+| `PopoverMenu` mis-placed, clipped, or never auto-closes without a seat grab | desktop menu unusable | D7 verified-in-scope spike in M4; same entry list drives the `driftwm.desktop.menu` real-window fallback |
+| `x-special/gnome-copied-files` / uri-list fidelity through GDK content providers | cut/paste fidelity, §6.1 | M5 spike against Dolphin/Nautilus; fallbacks: custom `ContentSerialize`, or `wl-clipboard-rs`/`wayland-client` on the same display |
+| GTK's Vulkan/GL renderer misbehaving on a GPU-less session | no icons painted, noisy logs | `GSK_RENDERER=cairo` in the harness and in the wrapper option; documented, switchable |
+| GTK4 draws CSD/resize handles on decorated windows | dialog geometry differs from driftwm's frame maths | icons use `decorated(false)`; dialogs are ordinary windows and driftwm's rule gives them decoration; sizes asserted from `msg state` in M6 |
+| glib main context + zbus runtime + driftwm thread interactions | deadlock or missed wakeups | one direction only: threads → `MainContext::invoke`, never the reverse; UI never awaits I/O; `zruntime` keeps zbus single-threaded |
 | Config-driven menus can be misconfigured | broken menu | strict local validation, `config check`, compiled-in default always available, errors name the exact index |
 | `exec` commands run arbitrary programs | surprise, stalls | detached, unawaited, logged, `timeout_sec` for logging only; `%`-code typos rejected before any shell sees them |
 | Writes under a live drag are lost (`move` silently, `resize` loudly) | lost placements | §5.3 debounce + classified retry |
 | Upstream IPC drift (no version negotiation) | silent breakage | tolerant serde, loud one-time warnings, `doctor`, fixture refresh on every driftwm bump |
-| Wayland clipboard custom MIME (`x-special/gnome-copied-files`) | cut/paste fidelity | verify in M6; fall back to `wl-copy`/data-control |
-| Icon themes missing or mismatched under Nix | ugly icons | wrap `XDG_DATA_DIRS`, `[desktop] icon_theme` |
-| N surfaces (one per icon) | memory/startup | unchanged from today; `Status` reports the count; batch `show()` after placement if it flickers |
+| Icon themes missing or mismatched under Nix | ugly icons | `wrapGAppsHook4` + explicit icon themes + librsvg; `[desktop] icon_theme` override |
+| N surfaces (one per icon) | memory/startup | measured 38.9 MB with 3 windows; `Status` reports the count; batch `present()` after placement if it flickers |
 
 ---
 
@@ -905,7 +1050,8 @@ cargoHash         = lib.fakeHash;                  # `nix build` prints the real
 Wallpaper/canvas layer · `.desktop` launcher editor GUI · drag-icon-onto-trash target ·
 preferences window · per-directory profiles · `ext-workspace`/bookmark-aware UI · `import` from other
 launchers · GSettings/kdeglobals icon-theme detection · NDJSON parity socket · menu `recent` ranking
-beyond the small launches counter.
+beyond the small launches counter · an alternative raw-`wayland-client` icon surface (no GTK) if the
+footprint ever matters more than the native theme.
 
 ---
 
@@ -913,11 +1059,14 @@ beyond the small launches counter.
 
 | Question | Decision |
 | --- | --- |
-| Canvas menu rendering | **anchored `QMenu`**; if M4 shows it clipped, misplaced, or unable to auto-close without a grab, fall back to the `driftwm.desktop.menu` real window (§9.7) |
+| GUI stack | **GTK 4 via gtk4-rs, pure Rust, no C++** — evidence and the alternatives measured in `docs/gui-framework.md`; cxx-Qt dropped because rustc 1.95 rejects its generated `include!` (unfixed upstream); egui/iced dropped because winit has no drag source and their clipboards are text-only |
+| Fallback ladder if GTK fails a spike | Qt 6 with a plain `cxx` bridge (C++ shell, no Rust-side QObjects) → raw `wayland-client` icon surfaces |
+| Canvas menu rendering | **`gtk::PopoverMenu`** from a `gio::Menu` model; if M4 shows it clipped, misplaced, or unable to auto-close without a grab, fall back to the `driftwm.desktop.menu` real window (D7) |
 | Icon size presets | `sm/md/lg/xl` = 32/48/72/96 accepted, `md` as the default (§6) |
-| Icon app_id | stays **`driftwm.desktop`** — compatible with existing users' rules and the current README; the auxiliary ids are `driftwm.desktop.dialog` and `driftwm.desktop.menu` |
+| Icon app_id | stays **`driftwm.desktop`** — compatible with existing users' rules and the current README; the auxiliary ids are `driftwm.desktop.dialog` and `driftwm.desktop.menu`; mechanism = `AppIdGuard` (D4) |
 | Polling fallback for state | **none**. The subscription is a hard requirement; no `--no-subscribe` flag, no `msg state` polling |
 | Dotfiles | respected (skipped) by default, configurable via `[desktop] show_hidden` and the `toggle_hidden` menu action / `ToggleHidden` IPC method |
+| Metadata/MIME/icon stack | GLib's own: `gio::DesktopAppInfo`, `gio::ContentType`, `gtk::IconTheme` — no second parser |
 
-Remaining unknowns are all `SPIKE`s with a milestone attached (M1 drag serial, M4 menu anchoring,
-M5 clipboard MIME fidelity), not open design questions.
+Remaining unknowns are all `SPIKE`s with a milestone attached (M1 `begin_move` serial, M4 popover
+anchoring, M5 clipboard MIME fidelity), not open design questions.
