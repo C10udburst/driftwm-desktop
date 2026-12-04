@@ -79,6 +79,7 @@ program:
 $ driftwm-desktop select-all
 $ driftwm-desktop copy --selected
 $ driftwm-desktop sort size
+$ driftwm-desktop open-terminal
 $ driftwm-desktop menu apps --at -300 200
 $ driftwm-desktop status --json
 ```
@@ -115,7 +116,7 @@ get without it are in the troubleshooting page.
 $ nix-shell -p pkg-config gtk4 librsvg rustc cargo gcc --run 'cargo test --all-targets'
 ```
 
-202 unit tests hold the parts that need no display; integration tests run the real client and
+207 unit tests hold the parts that need no display; integration tests run the real client and
 subscriber against a scripted compositor that refuses, lags and floods frames on demand;
 `./debug.sh` runs the whole stack nested under weston, which is where screenshots and window
 rules are settled. **[docs/debugging.md](docs/debugging.md)** covers all three.
