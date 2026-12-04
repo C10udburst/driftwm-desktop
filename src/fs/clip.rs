@@ -78,6 +78,41 @@ pub enum ClipContent {
     Url(String),
 }
 
+/// What this process last put on the clipboard, and whether it was a cut.
+///
+/// The desktop's own Copy→Paste is the single most common clipboard trip there is, and it is
+/// the one trip that does not need the compositor: we know exactly what we offered. Wayland
+/// hands a selection's bytes to the focused client only, so a desktop whose icons are
+/// unfocusable furniture can ask for its own copy and wait forever for a delivery that is
+/// never coming — which is a genuinely absurd way to discover that `Ctrl+C` worked and
+/// `Ctrl+V` did not. So the offer is remembered, and handed back while GTK still says this
+/// client owns the selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owned {
+    pub paths: Vec<PathBuf>,
+    pub cut: bool,
+}
+
+thread_local! {
+    static OFFERED: RefCell<Option<Owned>> = const { RefCell::new(None) };
+}
+
+/// The last thing this process offered, but only while nobody else has taken the clipboard
+/// since. `gdk_clipboard_is_local` is the authority: it goes false the moment another client
+/// owns the selection, so a copy made here, a copy made in a file manager, and a paste back
+/// here cannot paste a stale list.
+pub fn still_ours(clipboard: &gtk4::gdk::Clipboard) -> Option<Owned> {
+    if !clipboard.is_local() {
+        return None;
+    }
+    OFFERED.with(|o| o.borrow().clone())
+}
+
+/// Forget the remembered offer, so a paste after a trash or a failed write cannot repeat it.
+pub fn forget() {
+    OFFERED.with(|o| *o.borrow_mut() = None);
+}
+
 /// Build the provider for a copy or cut of `paths`: the URI list plus the cut flag,
 /// unioned so both spellings are offered at once.
 pub fn offer(clipboard: &gtk4::gdk::Clipboard, paths: &[PathBuf], cut: bool) -> Result<()> {
@@ -103,6 +138,14 @@ pub fn offer(clipboard: &gtk4::gdk::Clipboard, paths: &[PathBuf], cut: bool) -> 
     clipboard
         .set_content(Some(&union))
         .map_err(|e| Error::other(format!("clipboard offer refused: {e}")))?;
+    // Only remembered once the compositor accepted it: an offer that was refused must not be
+    // what a later Paste hands back.
+    OFFERED.with(|o| {
+        *o.borrow_mut() = Some(Owned {
+            paths: paths.to_vec(),
+            cut,
+        })
+    });
     Ok(())
 }
 
@@ -226,22 +269,50 @@ where
     };
 
     if state.files {
-        joiner.ask(COPIED_FILES_MIME, Slot::Copied);
-        joiner.ask(URI_LIST_MIME, Slot::Uris);
+        joiner.ask(clipboard, COPIED_FILES_MIME, Slot::Copied);
+        joiner.ask(clipboard, URI_LIST_MIME, Slot::Uris);
     }
     if state.image {
-        joiner.ask_image(&[
-            "image/png",
-            "image/jpeg",
-            "image/bmp",
-            "image/tiff",
-            "image/webp",
-        ]);
+        joiner.ask_image(
+            clipboard,
+            &[
+                "image/png",
+                "image/jpeg",
+                "image/bmp",
+                "image/tiff",
+                "image/webp",
+            ],
+        );
     }
     if state.text && !state.files {
-        joiner.ask("text/plain", Slot::Text);
+        joiner.ask(clipboard, "text/plain", Slot::Text);
     }
+    tracing::debug!(
+        files = state.files,
+        text = state.text,
+        image = state.image,
+        uri = state.uri,
+        "read(): fanning out"
+    );
     joiner.settle_if_nobody();
+
+    // A deadline on the fan-in, not a poll. Wayland delivers a clipboard's *bytes* only to
+    // the client holding data-device focus, and a read asked for by a client that does not
+    // hold it can simply never be answered — no error, no close, nothing. The person then
+    // clicks Paste and the desktop is waiting on a delivery that will not come. So the read
+    // is given a moment, and after that it answers with whatever arrived, which is `Nothing`
+    // when nothing did: the caller logs it, and the paste fails in a way anyone can read.
+    const WAIT: std::time::Duration = std::time::Duration::from_millis(600);
+    let armed = joiner.clone_ref();
+    tracing::debug!(
+        pending = joiner.shared.borrow().pending,
+        "arming the clipboard deadline"
+    );
+    // The local variant: the joiner is `Rc`, because the clipboard is UI-thread-only.
+    gtk4::glib::timeout_add_local_once(WAIT, move || {
+        tracing::debug!("clipboard deadline reached");
+        armed.give_up();
+    });
 }
 
 /// Which of the four shapes a read fills.
@@ -273,71 +344,59 @@ struct Joiner {
 }
 
 impl Joiner {
-    fn ask(&self, mime: &str, slot: Slot) {
+    fn ask(&self, clipboard: &gtk4::gdk::Clipboard, mime: &str, slot: Slot) {
         let shared = Rc::clone(&self.shared);
         let me = self.clone_ref();
         self.shared.borrow_mut().pending += 1;
         let mime = mime.to_string();
-        CLIP.with(|c| {
-            let clipboard = c.borrow().clone();
-            let Some(clipboard) = clipboard else {
-                shared.borrow_mut().pending -= 1;
-                me.finish();
-                return;
-            };
-            clipboard.read_async(
-                &[mime.as_str()],
-                gtk4::glib::Priority::DEFAULT,
-                gtk4::gio::Cancellable::NONE,
-                move |result| {
-                    let text = result
-                        .ok()
-                        .and_then(|(stream, _mime)| read_to_string(stream).ok());
-                    {
-                        let mut p = shared.borrow_mut();
-                        match slot {
-                            Slot::Copied => p.copied = text,
-                            Slot::Uris => p.uris = text,
-                            Slot::Text => p.text = text,
-                        }
-                        p.pending -= 1;
+        let asked = mime.clone();
+        tracing::debug!(mime = %asked, "asking the clipboard for bytes");
+        let want = [mime.as_str()];
+        clipboard.read_async(
+            &want,
+            gtk4::glib::Priority::DEFAULT,
+            gtk4::gio::Cancellable::NONE,
+            move |result| {
+                tracing::debug!(mime = %asked, ok = result.is_ok(), "clipboard answered");
+                let text = result
+                    .ok()
+                    .and_then(|(stream, _mime)| read_to_string(stream).ok());
+                {
+                    let mut p = shared.borrow_mut();
+                    match slot {
+                        Slot::Copied => p.copied = text,
+                        Slot::Uris => p.uris = text,
+                        Slot::Text => p.text = text,
                     }
-                    me.finish();
-                },
-            );
-        });
+                    p.pending -= 1;
+                }
+                me.finish();
+            },
+        );
     }
 
-    fn ask_image(&self, mimes: &[&str]) {
+    fn ask_image(&self, clipboard: &gtk4::gdk::Clipboard, mimes: &[&str]) {
         let shared = Rc::clone(&self.shared);
         let me = self.clone_ref();
         self.shared.borrow_mut().pending += 1;
         let mimes: Vec<String> = mimes.iter().map(|m| m.to_string()).collect();
-        CLIP.with(|c| {
-            let clipboard = c.borrow().clone();
-            let Some(clipboard) = clipboard else {
-                shared.borrow_mut().pending -= 1;
-                me.finish();
-                return;
-            };
-            let mimes_ref: Vec<&str> = mimes.iter().map(|m| m.as_str()).collect();
-            clipboard.read_async(
-                &mimes_ref,
-                gtk4::glib::Priority::DEFAULT,
-                gtk4::gio::Cancellable::NONE,
-                move |result| {
-                    if let Ok((stream, mime)) = result {
-                        if let Ok(bytes) = read_to_end(stream) {
-                            if !bytes.is_empty() {
-                                shared.borrow_mut().image = Some((bytes, mime.to_string()));
-                            }
+        let mimes_ref: Vec<&str> = mimes.iter().map(|m| m.as_str()).collect();
+        clipboard.read_async(
+            &mimes_ref,
+            gtk4::glib::Priority::DEFAULT,
+            gtk4::gio::Cancellable::NONE,
+            move |result| {
+                if let Ok((stream, mime)) = result {
+                    if let Ok(bytes) = read_to_end(stream) {
+                        if !bytes.is_empty() {
+                            shared.borrow_mut().image = Some((bytes, mime.to_string()));
                         }
                     }
-                    shared.borrow_mut().pending -= 1;
-                    me.finish();
-                },
-            );
-        });
+                }
+                shared.borrow_mut().pending -= 1;
+                me.finish();
+            },
+        );
     }
 
     /// Hand the answer over if nothing is in flight. Idempotent: the `done` slot is taken
@@ -362,12 +421,34 @@ impl Joiner {
             return;
         };
         let p = self.shared.borrow();
+        // What came back, byte counts and all. "Paste did nothing" is the report; this is the
+        // line that says whether the offer was empty, was named but unreadable, or arrived and
+        // parsed to nothing — three different answers that the desktop used to give silently.
+        tracing::debug!(
+            copied = p.copied.as_deref().unwrap_or(""),
+            uris = p.uris.as_deref().unwrap_or(""),
+            image = p.image.as_ref().map(|(b, m)| format!("{m}/{}b", b.len())),
+            text = p.text.as_deref().unwrap_or(""),
+            "clipboard read finished"
+        );
         cb(classify(
             p.copied.clone(),
             p.uris.clone(),
             p.image.clone(),
             p.text.clone(),
         ));
+    }
+
+    /// Answer with what has arrived so far, because nothing more is coming. Idempotent by
+    /// the same `done` slot as `finish`, so a delivery that lands one millisecond late is
+    /// ignored rather than double-fired.
+    fn give_up(&self) {
+        if self.shared.borrow().pending == 0 {
+            return;
+        }
+        tracing::debug!("clipboard read timed out; answering with what arrived");
+        self.shared.borrow_mut().pending = 0;
+        self.deliver();
     }
 
     fn clone_ref(&self) -> Self {
@@ -399,18 +480,6 @@ fn read_to_end(stream: gtk4::gio::InputStream) -> Result<Vec<u8>> {
         }
     }
     Ok(out)
-}
-
-thread_local! {
-    /// The clipboard of this display, cached for the read paths. GTK hands out the same
-    /// object every time, and only the UI thread reaches in here.
-    static CLIP: RefCell<Option<gtk4::gdk::Clipboard>> = const { RefCell::new(None) };
-}
-
-/// Remember the display's clipboard so [`read`] can be called from anywhere on the UI
-/// thread without threading a handle through every action.
-pub fn cache_clipboard(clipboard: &gtk4::gdk::Clipboard) {
-    CLIP.with(|c| *c.borrow_mut() = Some(clipboard.clone()));
 }
 
 #[cfg(test)]

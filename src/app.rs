@@ -657,6 +657,10 @@ impl Core {
     // ------------------------------------------------------------------ commands
 
     fn on_command(&mut self, cmd: Command) {
+        // One line per command the desktop acts on. Every "that verb did nothing" report has
+        // to be answerable from the log, and the answer is either "it never arrived" or the
+        // next line the arm itself writes.
+        tracing::debug!(command = ?cmd, "on the UI thread");
         match cmd {
             Command::Toggle => self.set_visible(self.hidden),
             Command::Show => self.set_visible(true),
@@ -950,10 +954,14 @@ impl Core {
     // ------------------------------------------------------------------ clipboard
 
     fn clipboard_offer(&mut self, paths: &[PathBuf], cut: bool) {
+        // Both clipboard entry points say what they found, because the alternative is a Copy
+        // or Paste that vanishes without a trace and a bug report that has nothing in it.
         let Some(display) = gtk4::gdk::Display::default() else {
+            tracing::warn!("no GDK display, so the clipboard is unreachable");
             return;
         };
         let clipboard = gtk4::gdk::Display::clipboard(&display);
+        tracing::debug!(count = paths.len(), cut, "offering to the clipboard");
         if let Err(e) = clip::offer(&clipboard, paths, cut) {
             tracing::warn!("{e}");
         }
@@ -961,10 +969,18 @@ impl Core {
 
     fn paste(&mut self) {
         let Some(display) = gtk4::gdk::Display::default() else {
+            tracing::warn!("no GDK display, so the clipboard is unreachable");
             return;
         };
         let clipboard = gtk4::gdk::Display::clipboard(&display);
         let state = clip::ClipState::of(&clipboard);
+        tracing::debug!(
+            files = state.files,
+            text = state.text,
+            image = state.image,
+            uri = state.uri,
+            "paste asked; what the clipboard advertises"
+        );
         if !state.pasteable() {
             // Wayland hands a clipboard's offer to whichever client holds the keyboard, and
             // a desktop widget usually holds nothing. So "the clipboard looks empty" is the
@@ -983,6 +999,22 @@ impl Core {
             );
             return;
         }
+        // Our own copy, answered from memory. The clipboard's bytes go only to the focused
+        // client, and an icon is furniture the compositor will not focus, so asking driftwm
+        // for what we ourselves copied can wait forever. GTK is the authority on whether we
+        // still hold the selection, so a copy made elsewhere in the meantime wins correctly.
+        if let Some(owned) = clip::still_ours(&clipboard) {
+            tracing::debug!(
+                files = owned.paths.len(),
+                cut = owned.cut,
+                "pasting what this desktop itself copied"
+            );
+            self.on_clip(clip::ClipContent::Files {
+                paths: owned.paths,
+                cut: owned.cut,
+            });
+            return;
+        }
         let weak = core_weak();
         clip::read(&clipboard, move |content| {
             with_core(&weak, move |core| core.on_clip(content));
@@ -993,10 +1025,25 @@ impl Core {
         let desktop = self.paths.desktop_dir.clone();
         let exists = |p: &Path| p.exists();
         match content {
-            clip::ClipContent::Nothing => {}
+            // Loud on purpose. Every other symptom of an empty clipboard is a Paste that
+            // appears to do nothing, and the reason is a Wayland rule no one thinks to
+            // suspect: only the focused client is shown what the clipboard holds.
+            clip::ClipContent::Nothing => {
+                tracing::warn!(
+                    "nothing to paste: the clipboard offered no bytes. On Wayland a selection's \
+                     contents are shown only to the focused client, so paste from a window the \
+                     compositor has focused"
+                );
+            }
             clip::ClipContent::Files { paths, cut } => {
                 let plan = paste::plan_files(&paths, cut, &desktop, &exists);
-                self.run_plan(plan);
+                let written = self.run_plan(plan);
+                // A cut is spendable once. The files are elsewhere now, and a second Paste
+                // would only complain about names that no longer exist — so the remembered
+                // offer goes, and `is_local` stops answering for a move already done.
+                if cut && written > 0 {
+                    clip::forget();
+                }
             }
             clip::ClipContent::Image { bytes, mime } => {
                 let suggestion = paste::suggestion(
@@ -1059,12 +1106,13 @@ impl Core {
         }
     }
 
-    fn run_plan(&mut self, plan: paste::Plan) {
+    /// Run a paste plan, and report how many files actually landed.
+    fn run_plan(&mut self, plan: paste::Plan) -> usize {
         for (path, reason) in &plan.refused {
             self.error(&format!("{}: {reason}", path.display()));
         }
         if plan.is_empty() {
-            return;
+            return 0;
         }
         let (written, errors) = paste::execute(&plan);
         for e in errors {
@@ -1073,6 +1121,7 @@ impl Core {
         self.rescan();
         // A new file lands in the free slot nearest the ones already placed, which is
         // where a paste from a file manager would have put it.
+        let landed = written.len();
         for path in written {
             if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
                 if self.positions.position(&name).is_none() {
@@ -1084,6 +1133,7 @@ impl Core {
         }
         self.save_positions();
         self.place_all();
+        landed
     }
 
     // ------------------------------------------------------------------ menus
@@ -1207,21 +1257,25 @@ impl Core {
         // own window for an icon menu, or a 1×1 window we place at the canvas point for a menu
         // opened on empty canvas. Only with no compositor at all — nowhere to put anything —
         // does it fall back to a window of its own.
+        let cap = menus::fit_height(self.active_output().map(|o| o.size[1]).unwrap_or(0));
         let surface = match self.menu_anchor() {
             Some(anchor) => {
                 let owns = anchor.1;
                 if owns {
                     menus::present_anchor(&anchor.0);
                 }
-                let surface = menus::popup_on(&rendered, &self.i18n, &anchor.0, owns);
+                let surface = menus::popup_on(&rendered, &self.i18n, &anchor.0, owns, cap);
                 if !owns {
                     // Hung off a window that is already on screen: raise it now.
                     surface.show_popup();
                 }
                 surface
             }
-            None => menus::popup_free(&rendered, &self.i18n),
+            None => menus::popup_free(&rendered, &self.i18n, cap),
         };
+        // Then pull the point in, so a menu asked for near an edge is a menu with a scrollbar
+        // rather than a menu with rows nobody can reach.
+        let target = self.clamp_into_view(target, surface.natural_size());
         self.menu_wanted = Some((surface.title().to_owned(), target));
         // The model and the action group must outlive this call; GTK holds the widgets, we
         // hold the `Rendered` that owns them.
@@ -1274,6 +1328,45 @@ impl Core {
             return (canvas.0.round() as i32, canvas.1.round() as i32);
         }
         (self.camera.0.round() as i32, self.camera.1.round() as i32)
+    }
+
+    /// Pull a menu's anchor point inside the view that is actually on screen.
+    ///
+    /// The canvas is unbounded and a window can be parked anywhere on it, but a popup is
+    /// placed against its parent by the positioner and driftwm never re-clamps it to the
+    /// output: asked for near the top edge, the menu renders with its first rows off screen.
+    /// Y grows upward on the canvas, and a popup grows *up* from its anchor, so the anchor's
+    /// ceiling is the top of the view minus the menu's own height, and its floor is a margin
+    /// off the bottom. A menu taller than the view cannot be rescued by arithmetic and is
+    /// left at the vertical centre, where its scrollbar is the only way to see the rest.
+    fn clamp_into_view(&self, want: Point, menu: (i32, i32)) -> Point {
+        let Some(out) = self.active_output() else {
+            return want;
+        };
+        let zoom = if self.zoom > 0.0 { self.zoom } else { 1.0 };
+        let half_w = (out.size[0] as f64 / 2.0) / zoom;
+        let half_h = (out.size[1] as f64 / 2.0) / zoom;
+        // Canvas units, from pixels: the menu is measured in the output's pixels.
+        let w = menu.0 as f64 / zoom;
+        let h = menu.1 as f64 / zoom;
+        let margin = 12.0;
+
+        let (want_x, want_y) = (want.0 as f64, want.1 as f64);
+        let x = if w >= half_w * 2.0 {
+            self.camera.0
+        } else {
+            want_x
+                .max(self.camera.0 - half_w + w / 2.0 + margin)
+                .min(self.camera.0 + half_w - w / 2.0 - margin)
+        };
+        let y = if h >= half_h * 2.0 {
+            self.camera.1
+        } else {
+            want_y
+                .max(self.camera.1 - half_h + margin)
+                .min(self.camera.1 + half_h - h - margin)
+        };
+        (x.round() as i32, y.round() as i32)
     }
 
     /// Hand the open menu to the compositor to place. The window is only movable once it

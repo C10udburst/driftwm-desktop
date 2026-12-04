@@ -124,6 +124,25 @@ impl MenuSurface {
         }
     }
 
+    /// How big the menu wants to be, in pixels. Asked before the popup is raised, because it
+    /// is what decides how close to an edge the anchor can safely sit: GTK measures a widget
+    /// that has never been mapped, so this costs nothing and waits on no frame.
+    pub fn natural_size(&self) -> (i32, i32) {
+        let child = match self {
+            MenuSurface::Window { window, .. } => window.child(),
+            MenuSurface::Popup { popover, .. } => popover.child(),
+        };
+        let Some(child) = child else {
+            return (320, 400);
+        };
+        // The *minimum*, not the natural size: a page that scrolls reports a huge natural
+        // height on purpose, and what the clamp needs is the height the popup will actually
+        // occupy — which is what the viewport promises never to exceed.
+        let (w, _, _, _) = child.measure(gtk4::Orientation::Horizontal, -1);
+        let (h, _, _, _) = child.measure(gtk4::Orientation::Vertical, -1);
+        (w.max(1), h.max(1))
+    }
+
     /// Raise the popup, once the anchor is where the menu was asked to open.
     pub fn show_popup(&self) {
         if let MenuSurface::Popup { popover, .. } = self {
@@ -204,7 +223,7 @@ pub fn pages(rows: &[Row]) -> Vec<Page> {
 /// what a section holds (`get_item_link` answers a submenu and answers NULL for a section), so
 /// a surface laying its own rows out must be fed the row tree `render` built while it still had
 /// the entries in hand.
-pub fn popup_free(rendered: &Rendered, i18n: &I18n) -> MenuSurface {
+pub fn popup_free(rendered: &Rendered, i18n: &I18n, max_height: i32) -> MenuSurface {
     let title = menu_title();
     let window = gtk4::Window::builder()
         .title(&title)
@@ -216,7 +235,7 @@ pub fn popup_free(rendered: &Rendered, i18n: &I18n) -> MenuSurface {
         let win = window.clone();
         Rc::new(move || win.close()) as Rc<dyn Fn()>
     };
-    let stack = page_stack(rendered, i18n, &close);
+    let stack = page_stack(rendered, i18n, &close, max_height);
     stack.set_visible_child_name(ROOT);
     window.set_child(Some(&stack));
 
@@ -271,6 +290,7 @@ pub fn popup_on(
     i18n: &I18n,
     anchor: &gtk4::Window,
     owns_anchor: bool,
+    max_height: i32,
 ) -> MenuSurface {
     let title = anchor.title().unwrap_or_default().to_string();
     let popover = gtk4::Popover::builder().has_arrow(false).build();
@@ -287,7 +307,7 @@ pub fn popup_on(
             }
         }) as Rc<dyn Fn()>
     };
-    let stack = page_stack(rendered, i18n, &dismiss);
+    let stack = page_stack(rendered, i18n, &dismiss, max_height);
     stack.set_visible_child_name(ROOT);
     popover.set_child(Some(&stack));
     popover.set_parent(anchor);
@@ -344,7 +364,12 @@ pub fn present_anchor(window: &gtk4::Window) {
 
 /// One menu's pages, in a stack, wired to `close` for the rows that end the menu. Shared by
 /// both surfaces so a popup and a window can never disagree about what a row does.
-fn page_stack(rendered: &Rendered, i18n: &I18n, close: &Rc<dyn Fn()>) -> gtk4::Stack {
+fn page_stack(
+    rendered: &Rendered,
+    i18n: &I18n,
+    close: &Rc<dyn Fn()>,
+    max_height: i32,
+) -> gtk4::Stack {
     let all = pages(rendered.rows());
     let stack = gtk4::Stack::builder()
         // Pages are not related in size — `Apps` is wide and crowded, `Views` is four rows —
@@ -396,7 +421,7 @@ fn page_stack(rendered: &Rendered, i18n: &I18n, close: &Rc<dyn Fn()>) -> gtk4::S
                 )),
             }
         }
-        stack.add_named(&scrolled(&list), Some(&page.name));
+        stack.add_named(&scrolled(&list, max_height), Some(&page.name));
     }
     stack
 }
@@ -500,16 +525,40 @@ fn nav_row(stack: &gtk4::Stack, page: &str, label: &str, icon: Option<&str>) -> 
 /// reader hunt for the right-hand end of a label, which is the opposite of what a menu is
 /// for. Height is the axis genuinely worth scrolling — a submenu with ninety entries is a
 /// real thing an installed system produces.
-fn scrolled(child: &impl gtk4::prelude::IsA<gtk4::Widget>) -> gtk4::ScrolledWindow {
+/// A page in a viewport: never scrolling sideways, sometimes vertically, and never taller
+/// than `max_height` pixels — which the caller derives from the output it is on, because a
+/// menu is a fixed-height thing and the screen is not.
+fn scrolled(
+    child: &impl gtk4::prelude::IsA<gtk4::Widget>,
+    max_height: i32,
+) -> gtk4::ScrolledWindow {
     gtk4::ScrolledWindow::builder()
         .child(child)
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
         .min_content_width(220)
         .max_content_width(460)
-        .max_content_height(560)
+        .max_content_height(max_height.max(160))
         .propagate_natural_height(true)
         .build()
+}
+
+/// What a menu is allowed to be, tall, when nothing better is known: the height of the output
+/// it will land on, minus room for the panel and for the gap the popup keeps from its anchor.
+///
+/// A constant is the wrong answer here. The shipped desktop menu is ~36 rows — some 700px —
+/// and a 768px output cannot show that *and* leave the menu where the person clicked: the
+/// popup grows upward from its anchor, driftwm places a popup by the positioner and never
+/// re-clamps it to the output, so a menu asked for near the top edge renders with its first
+/// rows off screen and unreachable. Capping to the output turns the overflow into the
+/// scrollbar, which is what a scrollbar is for.
+pub fn fit_height(output_px: i32) -> i32 {
+    if output_px <= 0 {
+        return 560;
+    }
+    // Sixty-two percent: enough that a menu still shows its own context — the icon or the
+    // point it was opened at — and enough rows to be worth scrolling.
+    (output_px as f64 * 0.62).round() as i32
 }
 
 #[cfg(test)]
