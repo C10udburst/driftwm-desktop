@@ -384,7 +384,10 @@ pub fn choose_app(
 
     // The searchable text lives beside the button, not inside it: GTK's own filter would
     // want a `GtkListBox` to filter, and matching is a `str::contains` on a lowercased name.
-    let rows: Rc<RefCell<Vec<(gtk4::Button, String)>>> = Rc::new(RefCell::new(Vec::new()));
+    // `(button, id, searchable name)`. The id and the name are both kept because Enter answers
+    // with one and the filter matches on the other, and the two are not interchangeable: the
+    // answer is handed to `gio` as an application id.
+    let rows: Rc<RefCell<Vec<(gtk4::Button, String, String)>>> = Rc::new(RefCell::new(Vec::new()));
     let list = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     for choice in choices {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -408,7 +411,7 @@ pub fn choose_app(
         let btn = gtk4::Button::builder().child(&row).has_frame(false).build();
         btn.set_halign(gtk4::Align::Fill);
         rows.borrow_mut()
-            .push((btn.clone(), choice.name.to_lowercase()));
+            .push((btn.clone(), choice.id.clone(), choice.name.to_lowercase()));
         {
             let slot = slot.clone();
             let win = window.clone();
@@ -433,7 +436,7 @@ pub fn choose_app(
         let rows = Rc::clone(&rows);
         search.connect_changed(move |s| {
             let needle = s.text().to_lowercase();
-            for (btn, name) in rows.borrow().iter() {
+            for (btn, _, name) in rows.borrow().iter() {
                 btn.set_visible(needle.is_empty() || name.contains(&needle));
             }
         });
@@ -448,11 +451,13 @@ pub fn choose_app(
             let first = rows
                 .borrow()
                 .iter()
-                .find(|(btn, _)| btn.is_visible())
-                .map(|(_, name)| name.clone());
-            if let Some(name) = first {
-                tracing::debug!(app = %name, "open with: Enter on the search field");
-                answer(&slot, Some(name));
+                .find(|(btn, _, _)| btn.is_visible())
+                .map(|(_, id, name)| (id.clone(), name.clone()));
+            if let Some((id, name)) = first {
+                tracing::debug!(app = %name, id = %id, "open with: Enter on the search field");
+                // The id, not the label: whatever the label says, `gio` launches by id, and a
+                // lowercased display name is not one.
+                answer(&slot, Some(id));
                 win.close();
             }
         });
@@ -499,10 +504,10 @@ pub fn choose_app(
 
 /// The rows a person can currently see, in order — the ones hidden by the search field are
 /// not part of the tab order and not what an arrow key should land on.
-fn visible_rows(rows: &[(gtk4::Button, String)]) -> Vec<gtk4::Button> {
+fn visible_rows(rows: &[(gtk4::Button, String, String)]) -> Vec<gtk4::Button> {
     rows.iter()
-        .filter(|(btn, _)| btn.is_visible())
-        .map(|(btn, _)| btn.clone())
+        .filter(|(btn, _, _)| btn.is_visible())
+        .map(|(btn, _, _)| btn.clone())
         .collect()
 }
 

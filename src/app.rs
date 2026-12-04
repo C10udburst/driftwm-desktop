@@ -1783,34 +1783,66 @@ impl Core {
     }
 }
 
-/// The applications that could take this item, from GIO's own association database.
+/// The applications that could take this item: the ones GIO associates with its MIME type
+/// first, then every other application the session knows.
+///
+/// The second half is not padding. GIO answers `all_for_type` from `mimeinfo.cache`, the index
+/// `update-desktop-database` writes, and that file simply does not exist for a data directory
+/// nobody has refreshed — most often a person's own `~/.local/share/applications`, where hand-
+/// written entries live. Measured: an entry declaring `MimeType=text/plain;` is returned by
+/// `AppInfo::all()`, is absent from `all_for_type("text/plain")` until the cache is generated,
+/// and `Open With` then claims nothing can open the file. A chooser that hides most of the
+/// applications to make its association look up is the wrong way round: claimants go first
+/// because they are the likely answer, and everything else stays in the list because a person
+/// choosing "Open With" has already decided to pick.
 fn open_with_choices(item: &DesktopItem) -> Vec<dialogs::AppChoice> {
-    let file = gtk4::gio::File::for_path(&item.path);
-    let apps = gtk4::gio::AppInfo::all_for_type(&item.mime);
-    let mut rows: Vec<dialogs::AppChoice> = apps
+    let mut rows: Vec<dialogs::AppChoice> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut add = |app: &gtk4::gio::AppInfo| {
+        let Some(id) = app.id() else { return };
+        let id = id.to_string();
+        if seen.contains(&id) {
+            return;
+        }
+        seen.push(id.clone());
+        rows.push(dialogs::AppChoice {
+            name: app.display_name().to_string(),
+            id,
+            icon: None,
+        });
+    };
+
+    // The default handler above the rest, then the other claimants, then everyone.
+    let default = gtk4::gio::AppInfo::default_for_type(&item.mime, false)
+        .and_then(|a| a.id())
+        .map(|i| i.to_string());
+    if let Some(default) = default.as_deref() {
+        if let Some(app) = gtk4::gio::AppInfo::all()
+            .into_iter()
+            .find(|a| a.id().map(|i| i.as_str() == default).unwrap_or(false))
+        {
+            add(&app);
+        }
+    }
+    let claimants: Vec<String> = gtk4::gio::AppInfo::all_for_type(&item.mime)
         .into_iter()
         .filter_map(|app| {
             let id = app.id()?;
-            Some(dialogs::AppChoice {
-                name: app.display_name().to_string(),
-                id: id.to_string(),
-                icon: None,
-            })
+            let id = id.to_string();
+            add(&app);
+            Some(id)
         })
         .collect();
-    rows.sort_by_key(|a| a.name.to_lowercase());
-    // The default handler first: the list is a chooser, and the obvious answer should be
-    // at the top.
-    if let Some(default) =
-        gtk4::gio::AppInfo::default_for_type(&item.mime, true).and_then(|a| a.id())
-    {
-        let default = default.to_string();
-        if let Some(at) = rows.iter().position(|r| r.id == default) {
-            let row = rows.remove(at);
-            rows.insert(0, row);
-        }
+    for app in gtk4::gio::AppInfo::all() {
+        add(&app);
     }
-    let _ = file;
+    // Names, not ids: the claimants are deliberately in front, so only the tail is sorted and
+    // the head keeps its order. One pass over `claimants`, not one GIO query per row.
+    let head = rows
+        .iter()
+        .take_while(|r| claimants.contains(&r.id))
+        .count();
+    rows[head..].sort_by_key(|a| a.name.to_lowercase());
     rows
 }
 
