@@ -88,16 +88,16 @@ The whole list, the flags and the exit codes: **[docs/cli.md](docs/cli.md)**.
 
 ## Reading
 
-| | |
-| --- | --- |
-| **[docs/setup.md](docs/setup.md)** | installing it, and the driftwm rules in full |
-| **[docs/config.md](docs/config.md)** | every setting, the state file, what is watched |
-| **[docs/menus.md](docs/menus.md)** | the menu file: keys, conditions, every built-in action, `%-codes` |
-| **[docs/usage.md](docs/usage.md)** | mouse, keyboard, selection, and what Wayland lets a clipboard do |
-| **[docs/cli.md](docs/cli.md)** | verbs, flags, keybinding recipes |
-| **[docs/ipc.md](docs/ipc.md)** | the D-Bus interface and the driftwm protocol it speaks |
-| **[docs/troubleshooting.md](docs/troubleshooting.md)** | symptoms, causes, what `doctor` checks |
-| **[docs/debugging.md](docs/debugging.md)** | developing against a nested compositor, and what a sandbox cannot show |
+|                                                        |                                                                        |
+| ------------------------------------------------------ | ---------------------------------------------------------------------- |
+| **[docs/setup.md](docs/setup.md)**                     | installing it, and the driftwm rules in full                           |
+| **[docs/config.md](docs/config.md)**                   | every setting, the state file, what is watched                         |
+| **[docs/menus.md](docs/menus.md)**                     | the menu file: keys, conditions, every built-in action, `%-codes`      |
+| **[docs/usage.md](docs/usage.md)**                     | mouse, keyboard, selection, and what Wayland lets a clipboard do       |
+| **[docs/cli.md](docs/cli.md)**                         | verbs, flags, keybinding recipes                                       |
+| **[docs/ipc.md](docs/ipc.md)**                         | the D-Bus interface and the driftwm protocol it speaks                 |
+| **[docs/troubleshooting.md](docs/troubleshooting.md)** | symptoms, causes, what `doctor` checks                                 |
+| **[docs/debugging.md](docs/debugging.md)**             | developing against a nested compositor, and what a sandbox cannot show |
 
 ## How it works, briefly
 
@@ -120,12 +120,6 @@ $ nix-shell -p pkg-config gtk4 librsvg rustc cargo gcc --run 'cargo test --all-t
 subscriber against a scripted compositor that refuses, lags and floods frames on demand;
 `./debug.sh` runs the whole stack nested under weston, which is where screenshots and window
 rules are settled. **[docs/debugging.md](docs/debugging.md)** covers all three.
-
-## Related
-
-- [DriftWM](https://github.com/malbiruk/driftwm) — the compositor
-- [PLAN.md](PLAN.md) — the design this implements, decisions and all
-- [docs/gui-framework.md](docs/gui-framework.md) — the GTK 4 spike, with the measurements
 
 ## License
 
