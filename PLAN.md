@@ -933,6 +933,26 @@ change, camera-anchored grid, Ctrl/Shift+drag export to external apps.
 17. `./debug.sh smoke` passes with no monitor attached: stack up, `is_widget: true` count matches the
     fixture, screenshot written, teardown leaves nothing running.
 
+### 13.2 Verified against the nested stack, and what each one exposed
+
+Every item above that can be checked without a hand on a mouse has been, against weston(headless,
+GL) ← driftwm ← this desktop. Four of them contradicted the code as written:
+
+| Check | Result |
+| --- | --- |
+| 3 `driftwm msg move …` persists | passes; the state file records the point the compositor was asked for and restart agrees |
+| 11 the menu opens at the asked canvas point | **failed** — `place_menu` drained a snapshot mailbox that was already empty, so no menu had ever been placed; it opened wherever driftwm chose |
+| 11 the menu is a surface, not a window | a popup now: `menu --icon notes.txt` draws the menu and the canvas still holds six windows |
+| 12 dialogs take focus and close | `./debug.sh dialogs` presses Open With's rows, Cancel, Rename's accept and Create Shortcut's accept; each answers with the right type of value and leaves no surface behind |
+| 9 icon size from the CLI | passes; `default_size` persists and overrides `[desktop] icon_size` when a state file exists |
+| — sorting | **failed** — see §18.1: `SortByName` folded into `rearrange`, whose comparator was "is a directory" over `HashMap` keys |
+| — "Open With" contents | **failed** — the list came only from `all_for_type`, which is empty without `mimeinfo.cache` |
+| — spurious startup warnings | the config watcher warned about a config directory it never created; now it creates it and stays quiet |
+
+`SIGTERM` and `SIGINT` save and exit (the flag-with-no-poller problem in §18.1), a stress run of
+menus, open-with, selection, all four sorts and a hide/show cycle produces **no GLib criticals**,
+and no `GListStore` or `GtkListView` remains anywhere in the tree to produce the old one.
+
 ---
 
 ## 14. Testing: a real headless compositor, a fake one, and unit tests

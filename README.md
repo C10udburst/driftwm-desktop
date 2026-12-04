@@ -343,6 +343,22 @@ than a session.
 `debug/driftwm.toml`, then the desktop against a scratch desktop directory — which is the only
 way to see what the compositor really did with a placement.
 
+```sh
+./debug.sh up        # weston + driftwm; RENDERER=gl for a GL-backed headless output
+./debug.sh app       # the desktop against debug/desktop, private session bus by default
+./debug.sh msg …     # straight to the compositor's IPC
+./debug.sh shot NAME # debug/shots/NAME.png
+./debug.sh dialogs   # press every dialog's buttons; assert each answers and closes
+./debug.sh apps      # what gio sees: applications, MIME database, one file's type
+./debug.sh down
+```
+
+`dialogs` exists because GTK4 activates a button through its internal click gesture, which wants
+real pointer state nothing headless can synthesize; the probe emits `clicked` itself, which is
+the same signal the gesture emits, and everything past that point is the program's own code.
+`apps` exists because "no application can open this" has three causes — no `.desktop` files, no
+MIME database, no `mimeinfo.cache` — and they look identical from the screen.
+
 ---
 
 ## Related
