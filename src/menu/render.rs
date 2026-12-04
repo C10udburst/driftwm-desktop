@@ -59,6 +59,16 @@ impl Row {
     }
 }
 
+/// Is there anything in these rows a person could actually act on? Separators and headings
+/// are decoration, and a submenu counts only if it holds something of its own.
+fn drawable(rows: &[Row]) -> bool {
+    rows.iter().any(|r| match r {
+        Row::Separator | Row::Heading(_) => false,
+        Row::Submenu { rows, .. } => drawable(rows),
+        Row::Item { .. } => true,
+    })
+}
+
 /// A rendered menu: the model to show, the actions to activate, and the entries behind
 /// them so the dispatcher can recover what the user picked.
 pub struct Rendered {
@@ -187,6 +197,16 @@ where
                 let sub = gtk4::gio::Menu::new();
                 let children_rows =
                     render_level(children, &sub, actions, flat, by_action, on_invoke);
+                // A submenu with nothing in it is a row that opens an empty page, and a
+                // dynamic source answers empty more often than a config author expects:
+                // `bookmarks` with no compositor attached, `desktop_subdirs` on a bare
+                // desktop, a category list where every entry was filtered out. The honest
+                // menu does not offer the row at all — a `›` that leads nowhere reads as a
+                // broken menu rather than as an empty list.
+                if !drawable(&children_rows) {
+                    tracing::debug!(row = %entry.label, "submenu is empty, not shown");
+                    continue;
+                }
                 rows.push(Row::Submenu {
                     label: entry.label.clone(),
                     icon: entry.icon.clone(),
