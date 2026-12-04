@@ -10,6 +10,9 @@ gdbus call … Run '{"command":"paste"}' ──┤──▶ org.driftwm.Desktop 
 python/any bus client          ──┘         (zbus thread)          (glib idle)
 ```
 
+The human-facing side — every verb, the flags, the exit codes, keybinding recipes — is
+**[docs/cli.md](cli.md)**. This page is the wire contract.
+
 One `Command` enum (`src/ipc/command.rs`) is the whole contract. It serialises to JSON, that
 JSON travels as one D-Bus string argument, and the daemon decodes it back. There is no second
 schema to keep in step.

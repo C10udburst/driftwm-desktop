@@ -219,12 +219,16 @@ cmd_up() {
 cmd_app() {
   load_env; need_dirs; fixture_contents
   if pid_of desktop; then warn "desktop already running (pid $(cat "$RUN/desktop.pid"))"; return 0; fi
+  # Both the directory and the config are scoped to debug/run: a nested run is a test, and a
+  # test that writes ~/.config is a test that edits the developer's menus. The first run there
+  # creates the file, which is the behaviour under test as much as the icons are.
+  local cfg="$RUN/config.toml"
   if [ -n "$DESKTOP_BIN" ]; then
     log "starting $DESKTOP_BIN"
-    "$DESKTOP_BIN" --desktop-dir "$FIXTURE" > "$LOGS/desktop.log" 2>&1 &
+    "$DESKTOP_BIN" --desktop-dir "$FIXTURE" --config "$cfg" > "$LOGS/desktop.log" 2>&1 &
   else
     log "starting driftwm-desktop via cargo run (set DESKTOP_BIN=... to skip the build)"
-    ( cd "$REPO" && cargo run -q -- --desktop-dir "$FIXTURE" ) > "$LOGS/desktop.log" 2>&1 &
+    ( cd "$REPO" && cargo run -q -- --desktop-dir "$FIXTURE" --config "$cfg" ) > "$LOGS/desktop.log" 2>&1 &
   fi
   echo $! > "$RUN/desktop.pid"
   sleep 2

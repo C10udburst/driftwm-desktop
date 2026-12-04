@@ -1,20 +1,24 @@
 # Menus
 
 Every menu the desktop shows — the canvas menu, the icon menu, and everything reachable from
-either — is data in the config file, with a compiled-in default that a config may override row
-by row. Nothing about the rows is hard-coded in the UI: the surface receives a rendered tree and
-draws it.
+either — is data in the config file. Nothing about the rows is hard-coded in the UI: the surface
+receives a rendered tree and draws it.
 
-This page is the reference. `README.md` gives a tour; `PLAN.md` §9 gives the reasoning.
+The file is written for you on the first run, and it *replaces* the defaults rather than adding to
+them: a config with three `[[desktop_menu]]` rows gives a three-row menu, which is why starting
+from the file the desktop wrote is easier than typing one from memory.
+
+This page is the reference for the menu rows. Settings around the file itself — where it lives,
+what else is in it, what is watched — are in **[docs/config.md](config.md)**; `PLAN.md` §9 has
+the reasoning.
 
 ```console
-$ driftwm-desktop config-init    # write the shipped defaults to the config path
 $ driftwm-desktop config-check   # every problem in the file, non-zero exit if any
 $ cargo run --example menu_dump  # print the built trees, and complain about what is wrong
 ```
 
-A desktop with no config file at all works, and shows exactly what `menu_dump` prints with no
-argument.
+The file the first run writes is exactly what `menu_dump` prints with no argument, which is the
+quickest way to read the shipped menus before editing them.
 
 ---
 

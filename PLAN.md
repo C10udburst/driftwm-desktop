@@ -1142,3 +1142,38 @@ Two omissions are deliberate:
   without a session bus — the layout was lost on the eventual kill. A dedicated thread blocks on
   `SIGINT`/`SIGTERM` and queues `UiInbound::Quit`, so the UI thread runs `Core::quit()`, which
   saves positions before leaving the loop.
+
+### 18.2 As-built, after the reports came in
+
+Things the first uses found that this plan did not say, each with the measurement that settled it:
+
+* **Menus are popups, hung off a window of our own.** §D7 allowed either. A `GtkPopover` is a real
+  `xdg_popup`: no compositor frame, invisible to the window list, dismissed by a click anywhere. A
+  popup still needs a parent surface, and a canvas belongs to the compositor, so each menu hangs
+  from a 1×1 `driftwm-desktop-menu-*` window moved to the requested canvas point first. Anchoring
+  to an icon window was tried and abandoned: furniture the compositor will not focus has its grab
+  refused, and the menu closed itself without drawing a row.
+* **Submenus are pages of one popup, not nested popups.** Each level is another page of a
+  `gtk4::Stack`, so depth costs a Back row rather than a second pointer grab.
+* **A row that cannot apply is not drawn.** §9.2 greyed such rows out with `enabled`. There is no
+  insensitive state now: `when` decides whether a row exists, which is what "Paste, when there is
+  something to paste" always meant.
+* **A hand-drawn row must split a detailed action name.** Radio rows share one stateful action and
+  name themselves `radio::<index>`; a `MenuButton` parses that detail into the parameter and a
+  surface that draws its own rows does not, so `activate_action("radio::2")` looked up an action
+  that does not exist and did nothing silently — every icon-size row dead, while the unit tests
+  that only inspected state stayed green. `menu/render.rs::activate` does the split, and
+  `examples/menu_click_probe.rs` emits the clicks.
+* **Reading one's own clipboard selection deadlocks the UI thread.** The owner writes the pipe,
+  and the compositor asks it on the thread that called `read_async`. `clip::read` refuses to read
+  what this client owns; our own copies are answered from memory, a cut is spendable once, and a
+  foreign read borrows a 1×1 window until the compositor says this window holds the keyboard.
+* **The config file is created on the first run.** §12 let a desktop run with no file at all, on
+  compiled-in defaults. Writing the defaults and then always loading from disk makes the watched
+  path, the path `config-check` validates and the path the menus came from one thing, and the file
+  a person goes looking for is there. An unwritable directory is still not fatal: the defaults stay
+  in memory and the log says so once.
+* **Templates are checked against their call sites.** A translation file is data and a missing
+  substitution prints `{version}` to a person's face; `ui/i18n.rs` walks every shipped template and
+  requires every `{name}` it asks for to be passed by every call site that uses it. Dead keys whose
+  placeholders no code supplied were deleted rather than patched.
