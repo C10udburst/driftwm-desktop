@@ -1015,6 +1015,16 @@ impl Core {
             });
             return;
         }
+        if clipboard.is_local() {
+            // Still our selection, nothing remembered: that is a cut whose move is done.
+            // Asking for its bytes would be pointless even if it were safe, and it is not
+            // safe — see `clip::read`, whose first act is to refuse a read of our own.
+            tracing::warn!(
+                "this desktop still owns the selection, and has nothing to paste from it: a \
+                 cut is pasted once, and the files are already where they were moved to"
+            );
+            return;
+        }
         let weak = core_weak();
         clip::read(&clipboard, move |content| {
             with_core(&weak, move |core| core.on_clip(content));

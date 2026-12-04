@@ -108,7 +108,8 @@ pub fn still_ours(clipboard: &gtk4::gdk::Clipboard) -> Option<Owned> {
     OFFERED.with(|o| o.borrow().clone())
 }
 
-/// Forget the remembered offer, so a paste after a trash or a failed write cannot repeat it.
+/// Forget the remembered offer. A cut is spendable once: the move landed, the names are gone
+/// from where they were, and a second Paste would only report files that no longer exist.
 pub fn forget() {
     OFFERED.with(|o| *o.borrow_mut() = None);
 }
@@ -252,10 +253,23 @@ pub fn classify(
 /// probe already told us which of them are worth asking for, so a clipboard with nothing
 /// usable costs no round trip. Reads run in parallel and the first shapes to arrive win
 /// the `classify` precedence, so a slow source cannot make the paste wait for it.
+///
+/// It refuses to read what this client owns, and answers `Nothing` instead. That is not
+/// shirking: a Wayland selection's bytes are written by its owner, and the owner is asked on
+/// the thread that called `read_async` — this one. Reading our own offer therefore waits for a
+/// delivery only the waiting thread could make. Measured here, that is a process parked on a
+/// futex with its D-Bus thread still answering politely while the loop that draws the desktop,
+/// dismisses a menu and saves the layout never wakes again. Callers that want their own copy
+/// ask [`still_ours`], which knows the paths without leaving the thread.
 pub fn read<F>(clipboard: &gtk4::gdk::Clipboard, on_done: F)
 where
     F: FnOnce(ClipContent) + 'static,
 {
+    if clipboard.is_local() {
+        tracing::debug!("the clipboard is this client's; its bytes are not readable from here");
+        on_done(ClipContent::Nothing);
+        return;
+    }
     let state = ClipState::of(clipboard);
     if !state.pasteable() {
         on_done(ClipContent::Nothing);
@@ -287,13 +301,6 @@ where
     if state.text && !state.files {
         joiner.ask(clipboard, "text/plain", Slot::Text);
     }
-    tracing::debug!(
-        files = state.files,
-        text = state.text,
-        image = state.image,
-        uri = state.uri,
-        "read(): fanning out"
-    );
     joiner.settle_if_nobody();
 
     // A deadline on the fan-in, not a poll. Wayland delivers a clipboard's *bytes* only to
@@ -305,14 +312,15 @@ where
     const WAIT: std::time::Duration = std::time::Duration::from_millis(600);
     let armed = joiner.clone_ref();
     tracing::debug!(
+        files = state.files,
+        text = state.text,
+        image = state.image,
+        uri = state.uri,
         pending = joiner.shared.borrow().pending,
-        "arming the clipboard deadline"
+        "asked the clipboard for bytes; giving the delivery a moment"
     );
     // The local variant: the joiner is `Rc`, because the clipboard is UI-thread-only.
-    gtk4::glib::timeout_add_local_once(WAIT, move || {
-        tracing::debug!("clipboard deadline reached");
-        armed.give_up();
-    });
+    gtk4::glib::timeout_add_local_once(WAIT, move || armed.give_up());
 }
 
 /// Which of the four shapes a read fills.
