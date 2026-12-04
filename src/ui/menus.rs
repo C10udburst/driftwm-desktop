@@ -44,24 +44,84 @@ pub fn menu_title() -> String {
     )
 }
 
-/// A menu that is open: one window, kept alive until it closes.
-pub struct MenuSurface {
-    window: gtk4::Window,
-    title: String,
+/// A menu that is open, in one of two shapes.
+///
+/// `Popup` is the ordinary one. A `GtkPopover` is a real `xdg_popup` surface: driftwm gives it
+/// no frame and no title bar, it stays out of the window list, and it goes away when the person
+/// clicks anywhere else — the behaviour a menu is supposed to have and a toplevel window cannot
+/// manage. A popup needs a parent surface, and there is always one available: the icon's own
+/// window for a menu opened on an icon, or a 1×1 window this module asks the compositor to
+/// place at the canvas point for a menu opened on empty canvas.
+///
+/// `Window` is what is left when there is nothing to anchor to and nothing to place — no
+/// compositor, and therefore no honest position for either surface.
+pub enum MenuSurface {
+    Window {
+        window: gtk4::Window,
+        title: String,
+    },
+    Popup {
+        popover: gtk4::Popover,
+        /// The surface this popup hangs off. Owned anchors are destroyed with the menu; a
+        /// popup hung off somebody's icon window has to leave that window standing.
+        anchor: gtk4::Window,
+        owns_anchor: bool,
+        title: String,
+    },
 }
 
 impl MenuSurface {
     pub fn close(&self) {
-        self.window.close();
+        match self {
+            MenuSurface::Window { window, .. } => window.close(),
+            MenuSurface::Popup {
+                popover,
+                anchor,
+                owns_anchor,
+                ..
+            } => {
+                popover.popdown();
+                if *owns_anchor {
+                    anchor.destroy();
+                }
+            }
+        }
     }
 
     pub fn is_visible(&self) -> bool {
-        self.window.is_visible()
+        match self {
+            MenuSurface::Window { window, .. } => window.is_visible(),
+            MenuSurface::Popup { popover, .. } => popover.is_visible(),
+        }
     }
 
-    /// The compositor's handle for finding this menu in a snapshot.
+    /// The compositor's handle for finding this menu in a snapshot. For a popup that is the
+    /// anchor's title, because a popup has no window id of its own to search for.
     pub fn title(&self) -> &str {
-        &self.title
+        match self {
+            MenuSurface::Window { title, .. } | MenuSurface::Popup { title, .. } => title,
+        }
+    }
+
+    /// Our own anchor, when there is one — the window the core must place before the popup is
+    /// raised, so that the menu opens where the person clicked rather than where a fresh
+    /// window happened to land.
+    pub fn placeable(&self) -> Option<&gtk4::Window> {
+        match self {
+            MenuSurface::Popup {
+                owns_anchor: true,
+                anchor,
+                ..
+            } => Some(anchor),
+            _ => None,
+        }
+    }
+
+    /// Raise the popup, once the anchor is where the menu was asked to open.
+    pub fn show_popup(&self) {
+        if let MenuSurface::Popup { popover, .. } = self {
+            popover.popup();
+        }
     }
 }
 
@@ -129,17 +189,13 @@ pub fn pages(rows: &[Row]) -> Vec<Page> {
     out
 }
 
-/// The menu's surface: a real window under `driftwm.desktop.menu`, one page per submenu.
+/// The menu as a toplevel window: the shape used when there is no surface to anchor a popup
+/// to and no compositor to place one. One page per submenu, focusable, closed by Escape or by
+/// losing focus.
 ///
-/// A submenu is a page of the one window rather than a surface of its own: a `gtk::Popover`
-/// inside a menu is another `xdg_popup`, and a compositor that owns the canvas answers those
-/// with `surface missing from known popups`. Depth therefore costs a page instead of a round
-/// trip, and the desktop menu can still open at a canvas point, which no Wayland client can
-/// place a popup at (§D7). Focusable, typeable, closed by Escape or by losing focus.
-///
-/// It draws from `Rendered::rows`, never from the `gio::Menu`: GLib will not hand back what a
-/// section holds (`get_item_link` answers a submenu and answers NULL for a section), so a
-/// surface laying its own rows out must be fed the row tree `render` built while it still had
+/// The rows come from `Rendered::rows`, never from the `gio::Menu`: GLib will not hand back
+/// what a section holds (`get_item_link` answers a submenu and answers NULL for a section), so
+/// a surface laying its own rows out must be fed the row tree `render` built while it still had
 /// the entries in hand.
 pub fn popup_free(rendered: &Rendered, i18n: &I18n) -> MenuSurface {
     let title = menu_title();
@@ -148,13 +204,144 @@ pub fn popup_free(rendered: &Rendered, i18n: &I18n) -> MenuSurface {
         .decorated(false)
         .resizable(false)
         .build();
-    let group = rendered.actions.clone();
-    window.insert_action_group(GROUP, Some(&group));
+    window.insert_action_group(GROUP, Some(&rendered.actions));
+    let close = {
+        let win = window.clone();
+        Rc::new(move || win.close()) as Rc<dyn Fn()>
+    };
+    let stack = page_stack(rendered, i18n, &close);
+    stack.set_visible_child_name(ROOT);
+    window.set_child(Some(&stack));
 
+    let key = gtk4::EventControllerKey::new();
+    {
+        let close = Rc::clone(&close);
+        key.connect_key_pressed(move |_c, keyval, _code, _state| {
+            if keyval == gtk4::gdk::Key::Escape {
+                close();
+                return gtk4::glib::Propagation::Stop;
+            }
+            gtk4::glib::Propagation::Proceed
+        });
+    }
+    window.add_controller(key);
+
+    // A menu the person has walked away from is a menu that should be gone. GTK4 has no blur
+    // event on Wayland, but `is-active` flips when the compositor moves focus, which is the
+    // same fact — trusted only after the window has been active once, so a compositor that
+    // maps the menu without focusing it does not close it instantly.
+    let was_active = Rc::new(Cell::new(false));
+    let close_on_blur = Rc::clone(&close);
+    window.connect_is_active_notify(move |w| {
+        if w.is_active() {
+            was_active.set(true);
+        } else if was_active.get() {
+            close_on_blur();
+        }
+    });
+
+    AppIdGuard::with(AppId::Menu.id(), || {
+        gtk4::prelude::WidgetExt::realize(&window);
+        window.present();
+    });
+    MenuSurface::Window { window, title }
+}
+
+/// The menu as a real popup surface, hung off `anchor`.
+///
+/// This is what a menu should be: an `xdg_popup`, so the compositor draws no frame, the window
+/// list never hears about it, and a click anywhere outside closes it (`autohide`). The earlier
+/// attempt at this failed with `surface missing from known popups` because the anchor was a
+/// helper window mapped at `0x0` — no surface, and nothing for a positioner to hang a popup
+/// off. A mapped 1×1 window is enough: measured against driftwm, the popup appears, points at
+/// its parent, and follows it when the compositor moves it, which is how the canvas menu gets
+/// placed — anchor to the canvas point, then raise.
+///
+/// `owns_anchor` says whether this menu also owns the anchor window and should destroy it on
+/// close. A menu opened on an icon anchors to the icon's own window and must not take it down.
+pub fn popup_on(
+    rendered: &Rendered,
+    i18n: &I18n,
+    anchor: &gtk4::Window,
+    owns_anchor: bool,
+) -> MenuSurface {
+    let title = anchor.title().unwrap_or_default().to_string();
+    let popover = gtk4::Popover::builder().has_arrow(false).build();
+    popover.set_has_arrow(!owns_anchor);
+    popover.set_autohide(true);
+    popover.insert_action_group(GROUP, Some(&rendered.actions));
+    let dismiss = {
+        let popover = popover.clone();
+        let anchor = anchor.clone();
+        Rc::new(move || {
+            popover.popdown();
+            if owns_anchor {
+                anchor.destroy();
+            }
+        }) as Rc<dyn Fn()>
+    };
+    let stack = page_stack(rendered, i18n, &dismiss);
+    stack.set_visible_child_name(ROOT);
+    popover.set_child(Some(&stack));
+    popover.set_parent(anchor);
+
+    // Escape closes a menu. `autohide` covers a click outside; it does not cover the keyboard.
+    let keys = gtk4::EventControllerKey::new();
+    {
+        let dismiss = Rc::clone(&dismiss);
+        keys.connect_key_pressed(move |_c, key, _code, _state| {
+            if key == gtk4::gdk::Key::Escape {
+                dismiss();
+                return gtk4::glib::Propagation::Stop;
+            }
+            gtk4::glib::Propagation::Proceed
+        });
+    }
+    anchor.add_controller(keys);
+
+    MenuSurface::Popup {
+        popover,
+        anchor: anchor.clone(),
+        owns_anchor,
+        title,
+    }
+}
+
+/// The 1×1 window a canvas menu hangs from. There is no surface under a right-click on empty
+/// canvas — the canvas belongs to the compositor — so the desktop supplies one, has the
+/// compositor put it at the requested canvas point, and pops the menu off it.
+///
+/// It is titled like a menu so the existing snapshot lookup finds it, and it is realised under
+/// the menu app id so a rule can strip it, hide it, or keep it out of the window list.
+pub fn anchor_window() -> gtk4::Window {
+    let title = menu_title();
+    gtk4::Window::builder()
+        .title(&title)
+        .decorated(false)
+        .resizable(false)
+        .default_width(1)
+        .default_height(1)
+        .build()
+}
+
+/// Show an anchor: mapped, focused, and ready to have a popup raised from it. Keys go to the
+/// anchor window and GTK routes them into its popover, so typing and Escape work exactly as
+/// they do for a menu window.
+pub fn present_anchor(window: &gtk4::Window) {
+    let win = window.clone();
+    AppIdGuard::with(AppId::Menu.id(), || {
+        gtk4::prelude::WidgetExt::realize(&win);
+        win.present();
+    });
+}
+
+/// One menu's pages, in a stack, wired to `close` for the rows that end the menu. Shared by
+/// both surfaces so a popup and a window can never disagree about what a row does.
+fn page_stack(rendered: &Rendered, i18n: &I18n, close: &Rc<dyn Fn()>) -> gtk4::Stack {
     let all = pages(rendered.rows());
     let stack = gtk4::Stack::builder()
         // Pages are not related in size — `Apps` is wide and crowded, `Views` is four rows —
-        // and a window that resize-jumps to its widest page looks broken on every page.
+        // and a surface that resize-jumps to its widest page looks broken on every page.
         .hhomogeneous(false)
         .vhomogeneous(false)
         .build();
@@ -184,8 +371,8 @@ pub fn popup_free(rendered: &Rendered, i18n: &I18n) -> MenuSurface {
                     checked,
                     action,
                 } => list.append(&item_row(
-                    &window,
-                    &group,
+                    close,
+                    &rendered.actions,
                     label,
                     icon.as_deref(),
                     *enabled,
@@ -204,41 +391,7 @@ pub fn popup_free(rendered: &Rendered, i18n: &I18n) -> MenuSurface {
         }
         stack.add_named(&scrolled(&list), Some(&page.name));
     }
-    stack.set_visible_child_name(ROOT);
-    window.set_child(Some(&stack));
-
-    let key = gtk4::EventControllerKey::new();
-    {
-        let win = window.clone();
-        key.connect_key_pressed(move |_c, keyval, _code, _state| {
-            if keyval == gtk4::gdk::Key::Escape {
-                win.close();
-                return gtk4::glib::Propagation::Stop;
-            }
-            gtk4::glib::Propagation::Proceed
-        });
-    }
-    window.add_controller(key);
-
-    // A menu the person has walked away from is a menu that should be gone. GTK4 has no
-    // blur event on Wayland, but `is-active` flips when the compositor moves focus, which
-    // is the same fact — and it is only trusted after the window has been active once, so
-    // a compositor that maps the menu without focusing it does not close it instantly.
-    let was_active = Rc::new(Cell::new(false));
-    window.connect_is_active_notify(move |w| {
-        if w.is_active() {
-            was_active.set(true);
-        } else if was_active.get() {
-            w.close();
-        }
-    });
-
-    let win = window.clone();
-    AppIdGuard::with(AppId::Menu.id(), || {
-        gtk4::prelude::WidgetExt::realize(&win);
-        win.present();
-    });
-    MenuSurface { window, title }
+    stack
 }
 
 /// A label that truncates rather than widening the menu. The whole string stays reachable as
@@ -273,7 +426,7 @@ fn heading_label(text: &str) -> gtk4::Label {
 
 /// A row that does something, and then gets out of the way.
 fn item_row(
-    window: &gtk4::Window,
+    close: &Rc<dyn Fn()>,
     group: &gtk4::gio::SimpleActionGroup,
     label: &str,
     icon: Option<&str>,
@@ -296,7 +449,7 @@ fn item_row(
     let btn = gtk4::Button::builder().child(&row).has_frame(false).build();
     btn.set_halign(gtk4::Align::Fill);
     btn.set_sensitive(enabled);
-    let sink = window.clone();
+    let close = Rc::clone(close);
     let group = group.clone();
     let action = action.to_string();
     btn.connect_clicked(move |_| {
@@ -304,7 +457,8 @@ fn item_row(
         // same group, so the bare name is what activates.
         let bare = action.split_once('.').map(|(_, n)| n).unwrap_or(&action);
         group.activate_action(bare, None);
-        sink.close();
+        // Then get out of the way — popdown or window close, whichever surface this is on.
+        close();
     });
     btn
 }
@@ -433,6 +587,17 @@ impl OpenMenus {
         let mut open = self.0.borrow_mut();
         open.retain(|s| s.is_visible());
         open.push(surface);
+    }
+
+    /// Raise the popup of the menu titled `title`, once its anchor has been placed. Done here
+    /// rather than by handing a surface out, because a surface is not `Clone` and the caller
+    /// only wants this one thing done to it.
+    pub fn raise_popup(&self, title: &str) {
+        for surface in self.0.borrow().iter() {
+            if surface.title() == title {
+                surface.show_popup();
+            }
+        }
     }
 
     pub fn close_all(&self) {

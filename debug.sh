@@ -143,6 +143,10 @@ export DBUS_SESSION_BUS_ADDRESS="$bus"
 export XDG_CONFIG_HOME="\$HOME/.config"
 export XDG_STATE_HOME="$RUN/state"
 export XDG_DATA_HOME="$RUN/data"
+# The caller's data dirs, kept: without them the nested session sees no hicolor icons, no
+# shared-mime-info and no installed applications, and every screenshot taken here shows
+# placeholder pixmaps and an empty "Open With" — facts about the harness, not about the app.
+export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export QT_QPA_PLATFORM=wayland
 export QT_WAYLAND_DISABLE_WINDOWDECORATION=1
 export WAYLAND_DEBUG="\${WAYLAND_DEBUG:-}"

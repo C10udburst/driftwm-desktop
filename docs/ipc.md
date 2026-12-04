@@ -93,6 +93,7 @@ running desktop or a bus.
 | `icon-size notes.txt` | `{"command":"icon_size","args":{"name":"notes.txt"}}` — ask, don't set |
 | `launch X` | `{"command":"launch","args":{"name":"firefox.desktop"}}` |
 | `launch X --action new-window` | `{"command":"launch","args":{"name":"firefox.desktop","action":"new-window"}}` |
+| `open-with NAME` | `{"command":"open_with","args":{"name":"report.pdf"}}` — the chooser, no menu needed |
 | `move-to NAME X Y` | `{"command":"move_to","args":{"name":"notes.txt","at":[-210,150]}}` |
 | `config check` | `{"command":"config_check"}` |
 
@@ -213,6 +214,7 @@ so the same nine things are also verbs, and a verb can be driven from anywhere:
 | `cut --selected` | put the selection on the clipboard as a move |
 | `paste` | paste the clipboard into the desktop directory |
 | `trash NAME…`, `rename NAME NEW`, `launch NAME` | do that, to named items |
+| `open-with NAME` | open one item through the chooser (the portal's ask, or our own list) |
 
 A rubber band is the same division of labour. A press on empty canvas is a press on the
 compositor: no client under it is told anything, so no desktop can draw its own selection

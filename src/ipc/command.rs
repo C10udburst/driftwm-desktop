@@ -90,6 +90,11 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         action: Option<String>,
     },
+    /// Open an item through the chooser: the portal's ask, or our own list when no portal
+    /// is running. A keybinding for "open this with…" should not have to drive a menu.
+    OpenWith {
+        name: String,
+    },
     /// Move an item to a canvas point (frame centre, Y-up).
     MoveTo {
         name: String,
@@ -154,6 +159,7 @@ impl Command {
                 Some(a) => format!("launch {name} --action {a}"),
                 None => format!("launch {name}"),
             },
+            Command::OpenWith { name } => format!("open-with {name}"),
             Command::MoveTo { name, at } => format!("move-to {name} {} {}", at[0], at[1]),
             Command::ConfigCheck => "config check".into(),
         }
@@ -195,6 +201,9 @@ mod tests {
             Command::Launch {
                 name: "firefox.desktop".into(),
                 action: Some("new-window".into()),
+            },
+            Command::OpenWith {
+                name: "report.pdf".into(),
             },
             Command::MoveTo {
                 name: "a.txt".into(),

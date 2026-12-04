@@ -73,7 +73,9 @@ pub enum Action {
         #[arg(long)]
         icon: Option<String>,
         /// Canvas point to open at, as two numbers (Y-up); defaults to the pointer.
-        #[arg(long, num_args = 2, value_names = ["X", "Y"])]
+        /// Hyphens allowed: canvas Y grows upward, so a point below the camera centre — which
+        /// is most of the canvas — is written `-300 200` and must parse as that.
+        #[arg(long, num_args = 2, value_names = ["X", "Y"], allow_hyphen_values = true)]
         at: Option<Vec<f64>>,
     },
     /// Select every icon. Typed keys reach the desktop only through the compositor, so
@@ -121,6 +123,8 @@ pub enum Action {
         #[arg(long)]
         action: Option<String>,
     },
+    /// Open an item through the chooser (the portal's ask, or our own application list).
+    OpenWith { name: String },
     /// Move an item to a canvas point (frame centre, Y-up).
     MoveTo {
         name: String,
@@ -438,6 +442,7 @@ pub fn to_command(action: &Action) -> Result<Command> {
             name: name.clone(),
             action: action.clone(),
         },
+        Action::OpenWith { name } => Command::OpenWith { name: name.clone() },
         Action::MoveTo { name, x, y } => Command::MoveTo {
             name: name.clone(),
             at: [*x, *y],

@@ -504,7 +504,7 @@ impl Core {
             self.reconcile(w);
         }
         self.place_all();
-        self.place_menu();
+        self.place_menu(&state);
         self.update_status();
     }
 
@@ -736,6 +736,13 @@ impl Core {
                 self.icon_size_command(name.as_deref(), size.as_deref())
             }
             Command::Launch { name, action } => self.launch(&name, action.as_deref()),
+            Command::OpenWith { name } => {
+                if self.items.contains_key(&name) {
+                    self.run_builtin(Builtin::OpenWith, Some(name));
+                } else {
+                    tracing::warn!("no item {name} on {}", self.paths.desktop_dir.display());
+                }
+            }
             Command::MoveTo { name, at } => {
                 if self.items.contains_key(&name) {
                     self.positions.set_position(&name, (at[0], at[1]));
@@ -1161,15 +1168,50 @@ impl Core {
         if rendered.is_empty() {
             return;
         }
-        let surface = menus::popup_free(&rendered, &self.i18n);
         let target = self.menu_target(root, name.as_deref(), screen);
         self.menu_point = Some(target);
+        // A menu is a popup surface whenever there is something to hang it from: the icon's
+        // own window for an icon menu, or a 1×1 window we place at the canvas point for a menu
+        // opened on empty canvas. Only with no compositor at all — nowhere to put anything —
+        // does it fall back to a window of its own.
+        let surface = match self.menu_anchor() {
+            Some(anchor) => {
+                let owns = anchor.1;
+                if owns {
+                    menus::present_anchor(&anchor.0);
+                }
+                let surface = menus::popup_on(&rendered, &self.i18n, &anchor.0, owns);
+                if !owns {
+                    // Hung off a window that is already on screen: raise it now.
+                    surface.show_popup();
+                }
+                surface
+            }
+            None => menus::popup_free(&rendered, &self.i18n),
+        };
         self.menu_wanted = Some((surface.title().to_owned(), target));
         // The model and the action group must outlive this call; GTK holds the widgets, we
         // hold the `Rendered` that owns them.
         self._rendered.retain(|r| !r.is_empty());
         self._rendered.push(rendered);
         self.menus.push(surface);
+    }
+
+    /// The window a menu's popup hangs from, and whether this menu owns it.
+    ///
+    /// Always an owned 1×1 window, placed at the menu's point before the popup is raised.
+    ///
+    /// The obvious parent for an icon's menu is the icon's own window, and that was tried
+    /// first: the popup then grabs the pointer, and a widget window is furniture the compositor
+    /// will not focus, so the grab is refused and GTK pops the menu straight back down — the
+    /// menu opens and draws nothing at all. A tiny window of our own is focusable, the compositor
+    /// moves it wherever the menu was asked to open, and the popup follows it (measured against
+    /// driftwm: placed, drawn, and repositioned with the parent). Closing the menu destroys it.
+    fn menu_anchor(&self) -> Option<(gtk4::Window, bool)> {
+        // No compositor means nothing to place the anchor with, so a popup would open wherever
+        // the window happened to land. The window surface says so honestly instead.
+        self.client.as_ref()?;
+        Some((menus::anchor_window(), true))
     }
 
     /// Where a menu should sit, in canvas units.
@@ -1204,16 +1246,20 @@ impl Core {
     /// Hand the open menu to the compositor to place. The window is only movable once it
     /// is mapped, so this runs from the snapshot that first shows it, and stays pending —
     /// never on a timer — until that snapshot arrives (§5.3).
-    fn place_menu(&mut self) {
+    fn place_menu(&mut self, state: &crate::driftwm::protocol::StateInfo) {
         let Some((title, centre)) = self.menu_wanted.clone() else {
             return;
         };
-        let (Some(client), Some(state)) = (self.client.clone(), self.snapshot.take()) else {
+        let Some(client) = self.client.clone() else {
             return;
         };
+        // The snapshot we are standing in, not the mailbox: `on_snapshot` took the mailbox
+        // empty to get here, and reading it again answered `None` forever — which is how a
+        // menu ended up wherever driftwm felt like putting it while the log still said
+        // `sent: menu`.
         let pid = std::process::id();
         let ids = [crate::ui::AppId::Menu.id(), crate::ui::AppId::Icon.id()];
-        let Some(window) = Client::our_windows_any(&state, &ids, pid)
+        let Some(window) = Client::our_windows_any(state, &ids, pid)
             .into_iter()
             .find(|w| w.title == title)
         else {
@@ -1226,6 +1272,10 @@ impl Core {
                 if let Err(e) = client.focus(window.id) {
                     tracing::debug!("focus menu: {e}");
                 }
+                // The anchor is where the person clicked, so the popup can be raised now: a
+                // popup is positioned by the compositor relative to its parent, and raising it
+                // earlier would show it wherever the window first landed.
+                self.menus.raise_popup(&title);
                 self.menu_wanted = None;
             }
             Err(e) if matches!(Refusal::of(&e), Refusal::NotOnScreenYet) => {}

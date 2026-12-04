@@ -355,6 +355,14 @@ pub struct AppChoice {
 
 /// The built-in chooser behind the portal: type to filter, click to pick. Reached when
 /// `org.freedesktop.portal.Desktop` offers no `OpenURI(ask = true)` (§12).
+///
+/// Rows are buttons in a box, deliberately not a `GtkListBox`. The list box kept its rows in
+/// a `GListStore`, and filtering them by visibility made GTK mutate that store from inside a
+/// notify handler, which is where the `g_list_store_remove: assertion
+/// '!g_sequence_iter_is_end (it)' failed` spam came from; and its rows only activate on click
+/// through the list box's own gesture, which under a compositor that decorates and focuses on
+/// click swallows the press that was just used to focus the window. A button answers a click
+/// by itself, which is what the menu rows have been doing all along.
 pub fn choose_app(
     title: &str,
     choices: Vec<AppChoice>,
@@ -374,42 +382,48 @@ pub fn choose_app(
         .build();
     box_.append(&search);
 
-    // Rows keep their searchable text beside them: `ListBox`'s own filter needs a
-    // `ListBoxFilterStringFunc`, which is a C callback we would rather not reach for.
-    let rows: Rc<RefCell<Vec<(gtk4::ListBoxRow, String)>>> = Rc::new(RefCell::new(Vec::new()));
-    let list = gtk4::ListBox::new();
+    // The searchable text lives beside the button, not inside it: GTK's own filter would
+    // want a `GtkListBox` to filter, and matching is a `str::contains` on a lowercased name.
+    let rows: Rc<RefCell<Vec<(gtk4::Button, String)>>> = Rc::new(RefCell::new(Vec::new()));
+    let list = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     for choice in choices {
-        let row = gtk4::ListBoxRow::builder().build();
-        let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let image = match choice.icon.as_deref() {
             Some(icon) if icon.contains('/') => gtk4::Image::from_file(icon),
             Some(name) => gtk4::Image::from_icon_name(name),
             None => gtk4::Image::from_icon_name("application-x-executable"),
         };
         image.set_pixel_size(20);
-        row_box.append(&image);
-        row_box.append(
-            &gtk4::Label::builder()
-                .label(&choice.name)
-                .xalign(0.0)
-                .build(),
-        );
-        row.set_child(Some(&row_box));
+        row.append(&image);
+        let label = gtk4::Label::builder()
+            .label(&choice.name)
+            .xalign(0.0)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .width_chars(24)
+            .max_width_chars(46)
+            .build();
+        label.set_tooltip_text(Some(&choice.name));
+        label.set_hexpand(true);
+        row.append(&label);
+        let btn = gtk4::Button::builder().child(&row).has_frame(false).build();
+        btn.set_halign(gtk4::Align::Fill);
         rows.borrow_mut()
-            .push((row.clone(), choice.name.to_lowercase()));
+            .push((btn.clone(), choice.name.to_lowercase()));
         {
             let slot = slot.clone();
             let win = window.clone();
             let id = choice.id.clone();
-            row.connect_activate(move |_| {
+            btn.connect_clicked(move |_| {
                 answer(&slot, Some(id.clone()));
                 win.close();
             });
         }
-        list.append(&row);
+        list.append(&btn);
     }
     let scroller = gtk4::ScrolledWindow::builder()
         .child(&list)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .min_content_width(260)
         .min_content_height(240)
         .max_content_height(420)
         .build();
@@ -419,10 +433,55 @@ pub fn choose_app(
         let rows = Rc::clone(&rows);
         search.connect_changed(move |s| {
             let needle = s.text().to_lowercase();
-            for (row, name) in rows.borrow().iter() {
-                row.set_visible(needle.is_empty() || name.contains(&needle));
+            for (btn, name) in rows.borrow().iter() {
+                btn.set_visible(needle.is_empty() || name.contains(&needle));
             }
         });
+    }
+    {
+        // Enter finishes the search rather than beeping in a text field: the top visible row
+        // is the best match by construction, since the default handler sorts first.
+        let slot = slot.clone();
+        let win = window.clone();
+        let rows = Rc::clone(&rows);
+        search.connect_activate(move |_| {
+            let first = rows
+                .borrow()
+                .iter()
+                .find(|(btn, _)| btn.is_visible())
+                .map(|(_, name)| name.clone());
+            if let Some(name) = first {
+                tracing::debug!(app = %name, "open with: Enter on the search field");
+                answer(&slot, Some(name));
+                win.close();
+            }
+        });
+    }
+    {
+        // Up and Down walk the results. The list box used to do this by itself, and a dialog
+        // where the arrows go nowhere is a dialog the person has to reach for the mouse for.
+        let rows = Rc::clone(&rows);
+        let keys = gtk4::EventControllerKey::new();
+        keys.connect_key_pressed(move |_c, key, _code, _state| {
+            if !matches!(key, gtk4::gdk::Key::Down | gtk4::gdk::Key::Up) {
+                return gtk4::glib::Propagation::Proceed;
+            }
+            let list = visible_rows(&rows.borrow());
+            if list.is_empty() {
+                return gtk4::glib::Propagation::Proceed;
+            }
+            let here = list.iter().position(|b| b.has_focus());
+            let next = match (key, here) {
+                (gtk4::gdk::Key::Down, None) => 0,
+                (gtk4::gdk::Key::Up, None) => list.len() - 1,
+                (gtk4::gdk::Key::Down, Some(i)) => (i + 1) % list.len(),
+                (gtk4::gdk::Key::Up, Some(i)) => (i + list.len() - 1) % list.len(),
+                _ => 0,
+            };
+            list[next].grab_focus();
+            gtk4::glib::Propagation::Stop
+        });
+        window.add_controller(keys);
     }
 
     let cancel = gtk4::Button::builder()
@@ -435,11 +494,20 @@ pub fn choose_app(
     box_.append(&cancel);
     window.set_child(Some(&box_));
     present(&window);
+    search.grab_focus();
 }
 
-/// A dialog window, mapped under the dialog app id so driftwm decorates it, lets it take
-/// focus and lists it in Alt-Tab (D4).
-/// A dialog window that can always be dismissed.
+/// The rows a person can currently see, in order — the ones hidden by the search field are
+/// not part of the tab order and not what an arrow key should land on.
+fn visible_rows(rows: &[(gtk4::Button, String)]) -> Vec<gtk4::Button> {
+    rows.iter()
+        .filter(|(btn, _)| btn.is_visible())
+        .map(|(btn, _)| btn.clone())
+        .collect()
+}
+
+/// A dialog window: mapped under the dialog app id so driftwm decorates it, lets it take
+/// focus and lists it in Alt-Tab (D4), and always dismissable.
 ///
 /// Escape is bound explicitly: `gtk::Window` has no Escape binding of its own (only
 /// `GtkDialog` does), and a compositor that hands out no server-side close button would
