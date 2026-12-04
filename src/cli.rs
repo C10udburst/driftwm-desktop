@@ -474,17 +474,18 @@ pub fn to_command(action: &Action) -> Result<Command> {
 /// them to a stray `config init` — the file is theirs once it exists, and overwriting it has
 /// to be something they asked for by name.
 pub fn init_config(paths: &Paths, force: bool) -> Result<PathBuf> {
-    if let Some(parent) = paths.config.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| Error::io("create the config directory", e))?;
-    }
     if paths.config.exists() && !force {
         return Err(Error::other(format!(
             "{} already exists; pass --force to replace it",
             paths.config.display()
         )));
     }
-    std::fs::write(&paths.config, crate::config::default::MENU_DEFAULT)
-        .map_err(|e| Error::io("write the config", e))?;
+    if force {
+        // `--force` is how the shipped starting point comes back after an experiment went
+        // wrong. The daemon does the same write on a first run, so one function owns it.
+        std::fs::remove_file(&paths.config).map_err(|e| Error::io("remove the config", e))?;
+    }
+    ConfigFile::write_default(&paths.config)?;
     tracing::info!("wrote {}", paths.config.display());
     Ok(paths.config.clone())
 }
@@ -527,7 +528,7 @@ pub fn check_config(paths: &Paths, json: bool) -> Result<CheckOutcome> {
     } else {
         if !from_user {
             println!(
-                "{} does not exist; the built-in default menus are in use",
+                "{} does not exist yet; the first run writes the defaults there, or run `config-init` now",
                 paths.config.display()
             );
         } else {

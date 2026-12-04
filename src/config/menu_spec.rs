@@ -207,7 +207,10 @@ pub const PLACEHOLDERS: &[&str] = &[
 ];
 
 impl ConfigFile {
-    /// Read a config file, or the compiled-in default when it does not exist.
+    /// Read the config file, or the compiled-in default when it does not exist.
+    ///
+    /// The second value is whether the file was there — a caller that *creates* it (the daemon,
+    /// `config-init`) wants to know it would have overwritten a person's work.
     pub fn load(path: &Path) -> Result<(ConfigFile, bool)> {
         if !path.exists() {
             let f = Self::from_toml_str(super::default::MENU_DEFAULT, Path::new("<default>"))?;
@@ -215,6 +218,53 @@ impl ConfigFile {
         }
         let text = std::fs::read_to_string(path).map_err(|e| Error::io("read config", e))?;
         Ok((Self::from_toml_str(&text, path)?, true))
+    }
+
+    /// Write the compiled-in defaults, atomically, and say whether this call created the file.
+    ///
+    /// Temp file in the same directory then `rename`, so a crash mid-write cannot leave a half
+    /// config that the next run refuses to parse.
+    pub fn write_default(path: &Path) -> Result<bool> {
+        if path.exists() {
+            return Ok(false);
+        }
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(dir) = dir {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| Error::io("create the config directory", e))?;
+        }
+        let tmp = path.with_extension("toml.new");
+        std::fs::write(&tmp, super::default::MENU_DEFAULT)
+            .map_err(|e| Error::io("write the config", e))?;
+        std::fs::rename(&tmp, path).map_err(|e| Error::io("move the new config into place", e))?;
+        Ok(true)
+    }
+
+    /// The config the desktop runs on: read from the file, having first written the defaults
+    /// into it if nothing was there.
+    ///
+    /// There are two reasons to create rather than silently assume. A person looking for the
+    /// file at the moment they first meet the desktop finds it, and the watched path is a real
+    /// path — so the file the watcher reloads, the file `config-check` validates, and the file
+    /// the menus came from are one and the same thing. A directory that will not take the file
+    /// is not fatal: the defaults stay in memory and the log says so once, because a read-only
+    /// `/etc`-style config is a legitimate way to run and not a reason to refuse to draw.
+    pub fn load_creating(path: &Path) -> Result<(ConfigFile, bool)> {
+        if !path.exists() {
+            match Self::write_default(path) {
+                Ok(true) => tracing::info!(
+                    "wrote the built-in menus to {}; edit it to change them",
+                    path.display()
+                ),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(
+                    "{} could not be created ({e}); running on the built-in defaults, \
+                     which no file will override",
+                    path.display()
+                ),
+            }
+        }
+        Self::load(path)
     }
 
     pub fn from_toml_str(text: &str, path: &Path) -> Result<ConfigFile> {
@@ -403,6 +453,61 @@ fn unknown_placeholders(text: &str, at: &str, key: &str, errs: &mut Vec<Validati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_run_writes_the_file_it_then_reads() {
+        // The daemon creates the config, so the watched path, the path `config-check` validates
+        // and the path the menus came from are one thing rather than three. And it must not do
+        // it twice: a person's edited menus are not ours to overwrite on the next start.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("dw-cfg-{nonce}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("driftwm-desktop").join("config.toml");
+
+        let (cfg, from_user) = ConfigFile::load_creating(&path).expect("the first run");
+        assert!(path.exists(), "the file is created, not assumed");
+        assert!(from_user, "and it is read back off the disk");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            crate::config::default::MENU_DEFAULT
+        );
+        assert!(!cfg.desktop_menu.is_empty(), "the defaults have rows");
+
+        // Second run, with their own edit in place: the file wins, as it always did.
+        std::fs::write(&path, "[desktop]\nlang = \"pl\"\n").unwrap();
+        let (cfg, from_user) = ConfigFile::load_creating(&path).expect("the second run");
+        assert!(from_user);
+        assert_eq!(cfg.desktop.lang, "pl");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_directory_that_will_not_take_the_file_is_not_fatal() {
+        // A read-only config location is a legitimate way to run. The defaults stay in memory
+        // and the run continues; refusing to draw would be the bug.
+        use std::os::unix::fs::PermissionsExt;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() + 1)
+            .unwrap_or(1);
+        let dir = std::env::temp_dir().join(format!("dw-cfg-ro-{nonce}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let path = dir.join("driftwm-desktop").join("config.toml");
+
+        let (cfg, from_user) = ConfigFile::load_creating(&path)
+            .expect("an unwritable config directory does not stop the desktop");
+        assert!(!from_user);
+        assert!(!cfg.desktop_menu.is_empty());
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn parse(text: &str) -> ConfigFile {
         ConfigFile::from_toml_str(text, Path::new("<test>")).unwrap()

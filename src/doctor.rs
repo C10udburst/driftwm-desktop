@@ -222,7 +222,7 @@ fn config_file(paths: &Paths, cfg: Option<&ConfigFile>) -> Check {
         return Check::ok(
             "config",
             format!(
-                "{} does not exist; the built-in default menus are in use",
+                "{} does not exist yet; the desktop writes the defaults there on its first run",
                 paths.config.display()
             ),
         );

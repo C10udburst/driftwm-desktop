@@ -2080,15 +2080,10 @@ pub fn run(_args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Resu
         )));
     }
     ui::init()?;
-    let (cfg, existed) = ConfigFile::load(&paths.config)?;
-    if existed {
-        tracing::info!("using {}", paths.config.display());
-    } else {
-        tracing::info!(
-            "no config at {}, using the built-in menus",
-            paths.config.display()
-        );
-    }
+    // The file is created on this first run if it is not there, so everything downstream — the
+    // watcher, `config check`, the next restart — reads the same path the menus came from.
+    let (cfg, _) = ConfigFile::load_creating(&paths.config)?;
+    tracing::info!("using {}", paths.config.display());
     for p in cfg.validate() {
         // Report at startup the same way `config check` does, then carry on without them.
         tracing::warn!("{p}");
