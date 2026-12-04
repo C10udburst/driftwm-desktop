@@ -3,4 +3,5 @@
 /debug/logs/
 /debug/shots/
 /debug/run/
+/debug/desktop
 /driftwm-screenshot-*.png

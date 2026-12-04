@@ -16,7 +16,7 @@ commit_idle_ms = 200         # a window quiet this long has finished moving
 save_debounce_ms = 300       # at most one state write per quiet stretch
 launch_debounce_ms = 800     # second launch of the same item inside this is suppressed
 show_hidden = false          # dotfiles on the desktop
-icon_backing = 0.0           # 0.0–1.0: a plate behind every icon, in the text's own colour.
+icon_backing = 0.3           # 0.0–1.0: a plate behind every icon, in the text's own colour.
                              # Raise it when a wallpaper swallows a label; 0 paints nothing
 terminal = ""                # last resort for open_terminal_here, after the portal and $TERMINAL
 # Theme. Empty follows the system: the GTK 4/3 settings.ini, then KDE's kdeglobals,
