@@ -18,6 +18,46 @@ What the mouse does, what the keyboard does, and what Wayland actually allows a 
 Selection and hover are drawn on the icon itself (a plate at a slightly stronger alpha), so they
 survive a theme that ships no "selected" icon.
 
+## State you can see in a menu
+
+Two rows report a setting rather than only offering one, and both mark themselves:
+
+* **Icon Size** ticks the size the menu is *about*. Opened on an icon, that is the icon's own
+  preset — its override if it has one, the desktop default if it does not. Opened on the canvas,
+  it is the desktop default. When the two differ, the icon's answer wins the tick: a menu that
+  marked the desktop's preset inside an icon's own menu would tell you the click you just made
+  did nothing.
+* **Show Hidden Files** is ticked while dotfiles are on the desktop, so the row says which of the
+  two states you are in before you click it.
+
+A row that cannot apply is not drawn at all — there is no greyed-out state to interpret
+([docs/menus.md](menus.md)).
+
+## Closing a widget
+
+"Close widget" on an icon's menu closes that window. The file is untouched: it is still on the
+desktop, still in the store, and still holding its cell.
+
+Any of these draws it again — they are the same pass that lays the icons out, and laying the
+desktop out means laying all of it out:
+
+```console
+$ driftwm-desktop sort name      # or rearrange, or any other order
+$ driftwm-desktop refresh
+$ driftwm-desktop show           # after a hide
+```
+
+A closed icon is the only way to lose one temporarily, and it survives a restart (positions are
+kept per name, not per window).
+
+## A terminal, a file manager
+
+`open-terminal` and `open-files` — on the canvas, or on a folder inside the desktop — look for
+something to run in this order: `[desktop] terminal`, `$TERMINAL`, `xdg-terminal-exec`, the
+terminal scheme handler, then every terminal and file manager we can name, skipping what is not
+installed. Nothing found is a legible failure: the log and the dialog list what was looked for,
+which is a different sentence from the first `No such file or directory` and its three candidates.
+
 ## Keyboard
 
 These work **when one of the desktop's windows has focus**. Since driftwm may never focus a

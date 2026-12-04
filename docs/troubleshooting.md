@@ -32,6 +32,9 @@ print the rule or setting that would fix them.
 | Icons are grey placeholders with their labels | the icon theme resolves nothing. Install a theme or set `[desktop] icon_theme`. This is a missing file, not a resolution bug — and in a sandbox with no themes installed it is the expected look |
 | `… could not be created (Read-only file system)` about the config | the defaults stay in memory and the desktop runs; nothing will override them. Point `--config` somewhere writable |
 | A row in the menu is missing | its `when` condition does not hold. A row that cannot apply is deliberately absent rather than greyed out — and a submenu whose rows all vanished is dropped entirely ([docs/menus.md](menus.md)) |
+| `cannot run konsole`, or one line and nothing happens | a configured terminal that is not installed used to end the search. Now the next candidate is tried, and when nothing at all is installed the message names every name that was looked for. Fix: `[desktop] terminal = "foot"` — anything on `$PATH`, with flags if you like — or install `xdg-terminal-exec` and let the session decide |
+| "Open in Files" opens nothing | the same story with file managers: no default registered for `inode/directory`, and none of the names we know installed. The message lists them. `driftwm-desktop open-files` reaches the same code from a keybinding |
+| An icon disappeared and nothing brought it back | "Close widget" closes the window and keeps the file; any layout pass redraws it — `sort`, `rearrange`, `refresh`, or `show` after a hide ([docs/usage.md](usage.md#closing-a-widget)) |
 | `config-check` lists a problem you do not see | the file is validated row by row: bad rows are dropped with a report and the rest of the menu loads. The running desktop does the same and logs it |
 
 ## Logs

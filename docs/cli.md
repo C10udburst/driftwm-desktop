@@ -28,6 +28,8 @@ desktop — two desktops laying out the same six icons is not a state anyone wan
 | `icon-size [NAME] [PRESET]` | read or set a preset; `all` means every item |
 | `launch NAME [--action ACTION]` | activate a launcher, or one of its `Desktop Action`s |
 | `open-with NAME` | the chooser for which application should open this file |
+| `open-terminal [FOLDER]` | a terminal on the desktop directory, or on a folder inside it |
+| `open-files [FOLDER]` | a file manager on the same |
 | `move-to NAME X Y` | place one item at a canvas point |
 | `status [--json]` | what the running desktop says about itself |
 | `doctor [--json]` | assert the environment and name the fixes |
@@ -86,7 +88,15 @@ exec = "driftwm-desktop menu"
 [[keybind]]
 keys = "SUPER+l"
 exec = "driftwm-desktop launch firefox.desktop"
+
+[[keybind]]
+keys = "SUPER+Escape"
+exec = "driftwm-desktop open-terminal"
 ```
+
+`open-terminal` and `open-files` are the two rows a compositor keybinding most often wants and
+that no keyboard shortcut on an icon can reach, because the desktop is furniture and furniture is
+not focused.
 
 `exec` runs on the compositor, which means the command already has `WAYLAND_DISPLAY` and
 `DRIFTWM_SOCKET` pointing at the right session.

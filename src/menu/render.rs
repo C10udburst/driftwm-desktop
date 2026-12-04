@@ -184,8 +184,14 @@ where
     // becomes one section and each separator closes it.
     let mut section = gtk4::gio::Menu::new();
     let mut have_items = false;
+    // A row with a mark is not automatically a radio row: a tick that stands on its own ("Show
+    // Hidden Files") must not join the size group, or it takes the group's mark with it and the
+    // size the person is looking at goes unmarked. Only the size rows share the one action.
+    let is_radio = |e: &MenuEntry| e.mark() == crate::menu::Mark::Radio && e.checked.is_some();
     // The radio group needs the checked index before its first row, so look it up once.
-    let checked_index = entries.iter().position(|e| e.checked == Some(true));
+    let checked_index = entries
+        .iter()
+        .position(|e| is_radio(e) && e.checked == Some(true));
     let mut radio_added = false;
     let flush = |menu: &gtk4::gio::Menu, section: &mut gtk4::gio::Menu, had: &mut bool| {
         if *had {
@@ -248,7 +254,7 @@ where
                 let _ = action; // the payload travels with the entry, not the action name
                 let item;
                 let action_name;
-                if entry.checked.is_some() {
+                if is_radio(entry) {
                     // Radio rows: ONE stateful action for the group, each item naming its
                     // own target. The item whose target equals the action's state is the
                     // one the theme draws a mark against.
@@ -331,7 +337,20 @@ pub fn icon_for(name: &str) -> gtk4::gio::Icon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menu::builtin::Builtin;
     use crate::menu::{exec::CommandSpec, ActionKind};
+
+    /// A row of the size group: the mark only travels on rows whose action *is* one of the size
+    /// presets, because anything else with a mark is a different kind of state.
+    fn size_leaf(label: &str, which: Builtin) -> MenuEntry {
+        MenuEntry {
+            path: "test".into(),
+            label: label.into(),
+            icon: None,
+            kind: MenuKind::Leaf(ActionKind::Builtin(which)),
+            checked: Some(false),
+        }
+    }
 
     fn leaf(label: &str) -> MenuEntry {
         MenuEntry {
@@ -471,9 +490,8 @@ mod tests {
         // from the command line. A test that only inspects the action's state cannot see
         // this, so this one goes through the same call the click handler makes.
         let hits: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-        let mut small = leaf("Small");
-        small.checked = Some(false);
-        let mut large = leaf("Large");
+        let small = size_leaf("Small", Builtin::IconSizeSm);
+        let mut large = size_leaf("Large", Builtin::IconSizeLg);
         large.checked = Some(true);
         let names = Rc::clone(&hits);
         let rendered = render(&[small, large], move |e| {
@@ -500,9 +518,8 @@ mod tests {
 
     #[test]
     fn checked_rows_share_one_stateful_action_marked_at_the_checked_index() {
-        let mut a = leaf("Small");
-        a.checked = Some(false);
-        let mut b = leaf("Large");
+        let a = size_leaf("Small", Builtin::IconSizeSm);
+        let mut b = size_leaf("Large", Builtin::IconSizeLg);
         b.checked = Some(true);
         let rendered = render(&[a, b], |_| {});
         let action = rendered
@@ -527,9 +544,8 @@ mod tests {
 
     #[test]
     fn activating_a_radio_row_reports_the_row_that_was_clicked() {
-        let mut a = leaf("Small");
-        a.checked = Some(false);
-        let mut b = leaf("Large");
+        let a = size_leaf("Small", Builtin::IconSizeSm);
+        let mut b = size_leaf("Large", Builtin::IconSizeLg);
         b.checked = Some(true);
         let hit = Rc::new(RefCell::new(Vec::<String>::new()));
         let sink = Rc::clone(&hit);

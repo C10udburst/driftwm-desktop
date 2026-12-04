@@ -22,7 +22,6 @@ use driftwm_desktop::config::menu_spec::ConfigFile;
 use driftwm_desktop::config::menu_spec::Root;
 use driftwm_desktop::menu::{self, BuildContext, MenuEntry, MenuKind, Visibility};
 use driftwm_desktop::model::item::DesktopItem;
-use driftwm_desktop::model::size::IconSize;
 use driftwm_desktop::ui::i18n::I18n;
 
 fn main() {
@@ -114,7 +113,11 @@ fn one(
         i18n,
         visibility: vis,
         item,
-        current_size: IconSize::Md,
+        // What a desktop with this config and no per-item overrides would mark. The dump is the
+        // audit, so it marks the same rows the running desktop would.
+        current_size: Some(cfg.desktop.icon_size),
+        default_size: cfg.desktop.icon_size,
+        show_hidden: cfg.desktop.show_hidden,
         client: None,
         desktop_dir: Path::new("/tmp"),
     };

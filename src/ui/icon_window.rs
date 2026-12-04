@@ -57,6 +57,12 @@ pub enum WidgetEvent {
     DragExport {
         name: String,
     },
+    /// The widget is gone — "Close widget" on its own menu, or a compositor keybinding. The file
+    /// it stood for is untouched, and nothing else in the program notices a window dying, so
+    /// without this event a closed widget is an icon lost for the rest of the session.
+    Closed {
+        name: String,
+    },
     /// A keyboard shortcut pressed while one of our windows held focus. The action belongs
     /// to the *selection*, not to the window that happened to be focused.
     Shortcut {
@@ -288,6 +294,18 @@ impl IconWindow {
         };
         me.attach_gestures(on_event.clone(), &item.path);
         me.attach_motion(on_event.clone());
+        // Say so when the widget is closed. `false` lets GTK finish the job: the core decides
+        // whether the icon is ever drawn again, and it decides that on the next layout pass.
+        {
+            let on_close = Rc::clone(&on_event);
+            let name = item.name.clone();
+            window.connect_close_request(move |_| {
+                on_close(WidgetEvent::Closed { name: name.clone() });
+                // Proceed, not Stop: GTK is to finish closing it. Whether the icon is ever drawn
+                // again is the core's decision, taken on the next layout pass.
+                gtk4::glib::Propagation::Proceed
+            });
+        }
         me.attach_keys(on_event);
         me.set_icon(view.icon.as_deref());
         me

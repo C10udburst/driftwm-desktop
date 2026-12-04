@@ -57,13 +57,42 @@ pub struct MenuEntry {
     pub label: String,
     pub icon: Option<String>,
     pub kind: MenuKind,
-    /// The check mark for radio rows, `None` for ordinary rows.
+    /// The mark on this row: `Some(true)` draws one, `Some(false)` means the row belongs to a
+    /// marked group and is not the marked one, `None` means the row shows no state at all.
     pub checked: Option<bool>,
+}
+
+/// How a row shows state. The difference matters to the drawer: radio rows share one action and
+/// one mark between them, a check row owns its own and is marked on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// Nothing to show.
+    Plain,
+    /// One of a group, of which exactly one is marked.
+    Radio,
+    /// A switch: on or off, independent of every other row.
+    Check,
 }
 
 impl MenuEntry {
     pub fn is_separator(&self) -> bool {
         matches!(self.kind, MenuKind::Separator)
+    }
+
+    /// What kind of mark this row's action carries, decided by the action rather than by the
+    /// caller remembering to say. A row that was asked to carry a mark it cannot show would
+    /// otherwise join a radio group it does not belong to and steal its mark.
+    pub fn mark(&self) -> Mark {
+        let MenuKind::Leaf(ActionKind::Builtin(b)) = &self.kind else {
+            return Mark::Plain;
+        };
+        if b.is_size_radio() {
+            Mark::Radio
+        } else if b.is_toggle() {
+            Mark::Check
+        } else {
+            Mark::Plain
+        }
     }
 }
 
@@ -122,8 +151,17 @@ pub struct BuildContext<'a> {
     pub visibility: Visibility,
     /// The item a per-icon menu was opened on.
     pub item: Option<&'a crate::model::item::DesktopItem>,
-    /// The preset this menu's scope shows as checked.
-    pub current_size: IconSize,
+    /// The preset the *target* of this menu is at — the item's own override when it has one,
+    /// the desktop default when it does not. `None` when there is nothing to say, and then no
+    /// size row is marked: marking the desktop's preset while the item under the pointer is
+    /// something else is worse than marking nothing, because it tells the person the click they
+    /// just made did nothing.
+    pub current_size: Option<IconSize>,
+    /// The desktop-wide preset, which is what the `icon_size_all_*` rows compare themselves to.
+    pub default_size: IconSize,
+    /// Whether dotfiles are on the desktop right now. A row labelled "Show Hidden Files" that
+    /// cannot say which of the two states it is in is a row that gets clicked twice.
+    pub show_hidden: bool,
     /// Live sources for `bookmarks` and the launch counters; `None` when the compositor
     /// is unreachable, which yields an empty submenu rather than a failed one.
     pub client: Option<&'a crate::driftwm::client::Client>,
@@ -192,7 +230,28 @@ fn build_level(
         }
     }
     collapse_separators(&mut out);
+    settle_size_marks(&mut out);
     out
+}
+
+/// Keep one size marked per level.
+///
+/// "This icon is Large and the desktop is Medium" is true, and both rows would mark themselves
+/// honestly — but the surface marks rows, not groups, so two ticks in one list read as one thing
+/// having two sizes. The narrower question wins where both are asked: a menu opened on an icon
+/// answers about that icon.
+fn settle_size_marks(rows: &mut [MenuEntry]) {
+    let is_size = |e: &MenuEntry, all: bool| {
+        matches!(&e.kind, MenuKind::Leaf(ActionKind::Builtin(b))
+            if b.is_size_radio() && b.id().contains("_all_") == all)
+    };
+    if rows.iter().any(|e| is_size(e, false)) {
+        for e in rows.iter_mut() {
+            if is_size(e, true) {
+                e.checked = None;
+            }
+        }
+    }
 }
 
 /// Drop separators that lead, trail, or double up, so a user deleting one row cannot
@@ -286,17 +345,21 @@ fn build_entry(
         return None;
     };
 
-    // Size rows are radio items: the checked one follows the scope's current preset.
+    // Which row is marked, and against what. Two scopes and two kinds of state: the per-item
+    // rows describe the thing under the pointer, the `_all_` rows describe the desktop-wide
+    // preset, and `toggle_hidden` describes whether dotfiles are shown. Marking every `_all_`
+    // row checked at once — which is what "this row is a radio row" was taken to mean — draws
+    // four ticks where one state should be.
     let checked = match e.action.as_deref().and_then(Builtin::parse) {
         Some(b) if b.is_size_radio() => {
             let wanted = size_of_action(b)?;
-            let applies_all = b.id().contains("_all_");
-            Some(if applies_all {
-                true
+            Some(if b.id().contains("_all_") {
+                wanted == ctx.default_size
             } else {
-                wanted == ctx.current_size
+                ctx.current_size == Some(wanted)
             })
         }
+        Some(Builtin::ToggleHidden) => Some(ctx.show_hidden),
         _ => None,
     };
 
@@ -331,6 +394,7 @@ fn expand_submenu(
     if let Some(which) = builtin::dynamic_of(target) {
         let mut children = dynamic::submenu(which, ctx);
         collapse_separators(&mut children);
+        settle_size_marks(&mut children);
         return Some(children);
     }
     if target == Root::Desktop.key() || target == Root::Icon.key() {
@@ -460,7 +524,9 @@ mod tests {
             i18n,
             visibility: v,
             item: None,
-            current_size: IconSize::Md,
+            current_size: Some(IconSize::Md),
+            default_size: IconSize::Md,
+            show_hidden: false,
             client: None,
             desktop_dir: Path::new("/tmp"),
         }
@@ -649,13 +715,53 @@ action = "icon_size_all_md"
 "#,
         );
         let mut c = ctx(&cfg, &i18n, Visibility::for_item(false));
-        c.current_size = IconSize::Lg;
+        // This icon is Large; the desktop as a whole is still Medium.
+        c.current_size = Some(IconSize::Lg);
+        c.default_size = IconSize::Md;
         let (entries, errs) = build(Root::Icon, &c);
         assert!(errs.is_empty());
         assert_eq!(
             entries.iter().map(|e| e.checked).collect::<Vec<_>>(),
-            vec![Some(false), Some(false), Some(true), Some(true)],
-            "the all-icons row has no per-item state to check"
+            vec![Some(false), Some(false), Some(true), None],
+            "the item's own size is marked, and the desktop-wide row forgoes its tick rather than              standing next to it as a second size for one thing"
+        );
+    }
+
+    #[test]
+    fn a_toggle_row_marks_the_state_it_reports() {
+        // "Show Hidden Files" without a tick is a coin flip, so the row has to know. And it must
+        // know as a *check*, not as a member of the size radio group: two kinds of state in one
+        // group means one of them is wrong.
+        let i18n = english();
+        let cfg = spec(
+            r#"
+[[desktop_menu]]
+action = "toggle_hidden"
+[[desktop_menu]]
+action = "icon_size_md"
+"#,
+        );
+        let mut off = ctx(&cfg, &i18n, Visibility::default());
+        off.show_hidden = false;
+        let (entries, errs) = build(Root::Desktop, &off);
+        assert!(errs.is_empty());
+        assert_eq!(
+            entries.iter().map(|e| e.checked).collect::<Vec<_>>(),
+            vec![Some(false), Some(true)]
+        );
+        assert_eq!(
+            entries.iter().map(|e| e.mark()).collect::<Vec<_>>(),
+            vec![Mark::Check, Mark::Radio],
+            "a tick and a radio group are not the same thing"
+        );
+
+        let mut on = ctx(&cfg, &i18n, Visibility::default());
+        on.show_hidden = true;
+        let (entries, _) = build(Root::Desktop, &on);
+        assert_eq!(
+            entries[0].checked,
+            Some(true),
+            "the tick follows the desktop"
         );
     }
 

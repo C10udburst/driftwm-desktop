@@ -107,6 +107,10 @@ running desktop or a bus.
 | `launch X` | `{"command":"launch","args":{"name":"firefox.desktop"}}` |
 | `launch X --action new-window` | `{"command":"launch","args":{"name":"firefox.desktop","action":"new-window"}}` |
 | `open-with NAME` | `{"command":"open_with","args":{"name":"report.pdf"}}` — the chooser, no menu needed |
+| `open-terminal` | `{"command":"open_terminal"}` — a terminal on the desktop directory |
+| `open-terminal projects` | `{"command":"open_terminal","args":{"name":"projects"}}` — a folder inside it |
+| `open-files` | `{"command":"open_files"}` — a file manager on the desktop directory |
+| `open-files projects` | `{"command":"open_files","args":{"name":"projects"}}` |
 | `move-to NAME X Y` | `{"command":"move_to","args":{"name":"notes.txt","at":[-210,150]}}` |
 | `config_check` | `{"command":"config_check"}` — the CLI's `config-check` reads the file itself and needs no running instance, so this form exists for a compositor that wants to ask the desktop which config *it* loaded |
 
@@ -227,6 +231,8 @@ so the same nine things are also verbs, and a verb can be driven from anywhere:
 | `paste` | paste the clipboard into the desktop directory |
 | `trash NAME…`, `rename NAME NEW`, `launch NAME` | do that, to named items |
 | `open-with NAME` | open one item through the chooser (the portal's ask, or our own list) |
+| `open-terminal [FOLDER]` | open a terminal on the desktop directory, or a folder inside it |
+| `open-files [FOLDER]` | open a file manager on the same |
 
 A rubber band is the same division of labour. A press on empty canvas is a press on the
 compositor: no client under it is told anything, so no desktop can draw its own selection

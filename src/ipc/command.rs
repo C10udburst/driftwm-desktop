@@ -104,6 +104,17 @@ pub enum Command {
         name: String,
         at: [i32; 2],
     },
+    /// Open a terminal in the desktop directory, or in a folder inside it. A keybinding for
+    /// "a terminal where my desktop is" is the reason this is a verb and not only a menu row.
+    OpenTerminal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Open a file manager on the desktop directory, or on a folder inside it.
+    OpenFiles {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     /// Validate the config file and report.
     ConfigCheck,
 }
@@ -166,6 +177,14 @@ impl Command {
             },
             Command::OpenWith { name } => format!("open-with {name}"),
             Command::MoveTo { name, at } => format!("move-to {name} {} {}", at[0], at[1]),
+            Command::OpenTerminal { name } => match name {
+                Some(n) => format!("open-terminal {n}"),
+                None => "open-terminal".into(),
+            },
+            Command::OpenFiles { name } => match name {
+                Some(n) => format!("open-files {n}"),
+                None => "open-files".into(),
+            },
             Command::ConfigCheck => "config check".into(),
         }
     }
@@ -216,6 +235,14 @@ mod tests {
             Command::MoveTo {
                 name: "a.txt".into(),
                 at: [120, -40],
+            },
+            Command::OpenTerminal { name: None },
+            Command::OpenTerminal {
+                name: Some("projects".into()),
+            },
+            Command::OpenFiles { name: None },
+            Command::OpenFiles {
+                name: Some("projects".into()),
             },
             Command::ConfigCheck,
         ];

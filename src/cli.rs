@@ -121,6 +121,16 @@ pub enum Action {
         /// sm, md, lg or xl. Omit to read the current preset.
         size: Option<String>,
     },
+    /// Open a terminal in the desktop directory, or in a folder inside it.
+    OpenTerminal {
+        /// A folder in the desktop directory; the directory itself when omitted.
+        name: Option<String>,
+    },
+    /// Open a file manager on the desktop directory, or on a folder inside it.
+    OpenFiles {
+        /// A folder in the desktop directory; the directory itself when omitted.
+        name: Option<String>,
+    },
     /// Activate a launcher, or one of its actions.
     Launch {
         name: String,
@@ -452,6 +462,8 @@ pub fn to_command(action: &Action) -> Result<Command> {
             action: action.clone(),
         },
         Action::OpenWith { name } => Command::OpenWith { name: name.clone() },
+        Action::OpenTerminal { name } => Command::OpenTerminal { name: name.clone() },
+        Action::OpenFiles { name } => Command::OpenFiles { name: name.clone() },
         Action::MoveTo { name, x, y } => Command::MoveTo {
             name: name.clone(),
             at: [*x, *y],
@@ -671,6 +683,20 @@ mod tests {
                 Command::IconSize {
                     name: Some("a.txt".into()),
                     size: Some("xl".into()),
+                },
+            ),
+            (vec!["open-terminal"], Command::OpenTerminal { name: None }),
+            (
+                vec!["open-terminal", "projects"],
+                Command::OpenTerminal {
+                    name: Some("projects".into()),
+                },
+            ),
+            (vec!["open-files"], Command::OpenFiles { name: None }),
+            (
+                vec!["open-files", "projects"],
+                Command::OpenFiles {
+                    name: Some("projects".into()),
                 },
             ),
         ];

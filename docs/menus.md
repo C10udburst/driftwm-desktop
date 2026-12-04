@@ -123,6 +123,22 @@ it opens, from the state of the machine:
 | `bookmarks` | the user's GTK bookmarks and the desktop directory |
 | `desktop_subdirs` | folders inside the desktop directory |
 
+### Rows that show state
+
+Two kinds of row carry a tick, and they are different things:
+
+* **A radio row** is one of a group, of which exactly one is marked: the four size presets. Which
+  one is marked depends on what the menu is about — the icon under the pointer, if there is one,
+  and its own override before the desktop default. A group asks one question, so a level that
+  contains both the per-item rows and the `icon_size_all_*` rows marks the item's answer only;
+  the wider question goes unmarked rather than standing beside it as a second size for one thing.
+* **A check row** is a switch, marked or not on its own: `toggle_hidden` is ticked while dotfiles
+  are on the desktop.
+
+Rows are marked by their action, not by a key in the config — `action = "icon_size_lg"` is a radio
+row because the action *is* a size. Anything else you write is a plain row, and `when` remains the
+only condition that decides whether a row exists at all.
+
 `apps` answers to `[menu.apps]`:
 
 ```toml

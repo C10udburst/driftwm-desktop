@@ -96,6 +96,10 @@ pub struct Core {
     /// honoured it, and therefore whether a report elsewhere is the user's doing or merely
     /// configure traffic still in flight (§5.2). The reasoning lives in `model::placement`.
     placements: crate::model::placement::Placements,
+    /// Names that have appeared in a snapshot at least once. A window we mapped a moment ago is
+    /// absent from the compositor's list too, and is very much alive; only a name that has been
+    /// seen and then stops being seen has lost its widget.
+    seen: std::collections::HashSet<String>,
     /// Size we last asked for, so a resize is not re-sent every snapshot.
     asked_size: HashMap<u64, Size>,
     /// Where the compositor last said each of our windows is, in canvas units.
@@ -225,6 +229,7 @@ impl Core {
             grid,
             windows: Vec::new(),
             win_ids: HashMap::new(),
+            seen: std::collections::HashSet::new(),
             menu_point: None,
             placements: crate::model::placement::Placements::default(),
             asked_size: HashMap::new(),
@@ -409,6 +414,20 @@ impl Core {
                     window.set_hovered(hovered);
                 }
             }
+            Ev::Closed { name } => {
+                // The widget answered a close and is on its way out. Forget the window, keep the
+                // item and its cell: the file is where it was, and the next layout pass draws it
+                // again. Nothing here recreates it on the spot — a person who closed a widget and
+                // watched it reappear in the same frame would call that a bug, not a rescue.
+                self.win_ids.remove(&name);
+                self.seen.remove(&name);
+                self.selected.remove(&name);
+                self.windows.retain(|w| w.name() != name);
+                self.paint_selection();
+                tracing::info!(
+                    "{name}: its widget is closed; the file stays, and Rearrange, Sort, Refresh or Show will draw it again"
+                );
+            }
         }
     }
 
@@ -497,15 +516,45 @@ impl Core {
             if let Some(name) = ui::icon_name_of(&w.title) {
                 if self.items.contains_key(name) {
                     self.win_ids.insert(name.to_string(), w.id);
+                    self.seen.insert(name.to_string());
                 }
             }
         }
         for w in &ours {
             self.reconcile(w);
         }
+        self.prune_closed();
         self.place_all();
         self.place_menu(&state);
         self.update_status();
+    }
+
+    /// Drop the widgets the compositor no longer has.
+    ///
+    /// A closed icon leaves the GTK object standing with no surface behind it, and `sync_windows`
+    /// makes a window only for an item that has none — so without this, "Close widget" cost the
+    /// person an icon for the rest of the session and no amount of rearranging brought it back.
+    /// Hidden icons are left alone: their surfaces are missing because we asked for that, and
+    /// showing them again is a `show`, not a rebuild.
+    fn prune_closed(&mut self) {
+        if self.hidden {
+            return;
+        }
+        let dead: Vec<String> = self
+            .windows
+            .iter()
+            .filter(|w| self.seen.contains(w.name()) && !self.win_ids.contains_key(w.name()))
+            .map(|w| w.name().to_string())
+            .collect();
+        for name in dead {
+            self.win_ids.remove(&name);
+            self.selected.remove(&name);
+            self.windows.retain(|w| w.name() != name);
+            self.seen.remove(&name);
+            tracing::info!(
+                "{name}: its widget is closed; the file stays, and Rearrange, Sort, Refresh or Show will draw it again"
+            );
+        }
     }
 
     /// Record what the user did to one of our windows, if anything.
@@ -695,12 +744,15 @@ impl Core {
             Command::Restore { name } => {
                 self.positions.forget(&name);
                 self.save_positions();
+                self.sync_windows();
                 self.place_all();
             }
             Command::Menu { root, name, screen } => match root {
                 crate::ipc::MenuRoot::Desktop => self.open_menu(Root::Desktop, name, screen),
                 crate::ipc::MenuRoot::Icon => self.open_menu(Root::Icon, name, screen),
-                crate::ipc::MenuRoot::Named(submenu) => self.open_named(&submenu, screen),
+                crate::ipc::MenuRoot::Named(submenu) => {
+                    self.open_named(&submenu, name.as_deref(), screen)
+                }
             },
             Command::Paste => self.paste(),
             Command::Copy { names, cut } => {
@@ -762,6 +814,14 @@ impl Core {
                     tracing::warn!("no item {name} on {}", self.paths.desktop_dir.display());
                 }
             }
+            Command::OpenTerminal { name } => match self.desktop_path(name.as_deref()) {
+                Some(at) => self.terminal_at(&at),
+                None => self.missing_in_desktop(name.as_deref()),
+            },
+            Command::OpenFiles { name } => match self.desktop_path(name.as_deref()) {
+                Some(at) => self.reveal_at(&at),
+                None => self.missing_in_desktop(name.as_deref()),
+            },
             Command::MoveTo { name, at } => {
                 if self.items.contains_key(&name) {
                     self.positions.set_position(&name, (at[0], at[1]));
@@ -821,6 +881,12 @@ impl Core {
 
     fn set_visible(&mut self, visible: bool) {
         self.hidden = !visible;
+        if visible {
+            // "Show" means the desktop as it is now, not the windows that happen to survive. An
+            // icon whose widget was closed is still a file on the desktop, and there is no other
+            // way to get it back.
+            self.sync_windows();
+        }
         for window in self.windows.clone() {
             if visible {
                 window.show();
@@ -828,8 +894,60 @@ impl Core {
                 window.window().set_visible(false);
             }
         }
+        if visible {
+            self.place_all();
+        }
         tracing::info!("icons {}", if visible { "shown" } else { "hidden" });
         self.update_status();
+    }
+
+    /// A name from another process, resolved inside the desktop directory. No name means the
+    /// directory itself; a name that is not there is refused rather than trusted, because a
+    /// command that crosses a process boundary must not get to name paths the desktop does not
+    /// own.
+    fn desktop_path(&self, name: Option<&str>) -> Option<PathBuf> {
+        let Some(name) = name else {
+            return Some(self.paths.desktop_dir.clone());
+        };
+        let candidate = self.paths.desktop_dir.join(name);
+        candidate.exists().then_some(candidate)
+    }
+
+    fn missing_in_desktop(&self, name: Option<&str>) {
+        self.error(&format!(
+            "nothing named {} in {}",
+            name.unwrap_or("(unnamed)"),
+            self.paths.desktop_dir.display()
+        ));
+    }
+
+    /// A terminal looking at `dir`. The menu row and the verb share this, so a keybinding and a
+    /// click cannot drift apart on which terminal wins or what gets said when none does.
+    fn terminal_at(&self, dir: &Path) {
+        let dir = if dir.is_dir() {
+            dir.to_path_buf()
+        } else {
+            dir.parent().map(Path::to_path_buf).unwrap_or_default()
+        };
+        if let Err(e) = actions::open_terminal(&dir, &self.cfg.desktop.terminal) {
+            self.error(&e.to_string());
+        }
+    }
+
+    /// Show `path` in a file manager — the folder itself when it *is* a folder.
+    fn reveal_at(&self, path: &Path) {
+        if let Err(e) = actions::reveal(path) {
+            self.error(&e.to_string());
+        }
+    }
+
+    /// The preset one item is drawn at: its own override, or the desktop-wide preset.
+    fn effective_size(&self, name: &str) -> IconSize {
+        self.positions
+            .sizes
+            .get(name)
+            .cloned()
+            .unwrap_or(self.positions.default_size)
     }
 
     fn quit(&mut self) {
@@ -908,6 +1026,9 @@ impl Core {
     /// the top-left slot stays wherever the top-left icon already is, and a desktop arranged
     /// from the far corner stays in the far corner.
     fn arrange(&mut self, mode: crate::model::sort::SortOrder) {
+        // Every layout pass is also the way back from a closed widget: laying the desktop out
+        // means laying all of it out, and a closed icon is still a file on the desktop.
+        self.sync_windows();
         // The order comes from `model::sort`, which is pure and tested. What it replaces is a
         // comparison of "is a directory" over `HashMap` keys: five of six items compared equal,
         // so the layout kept hash order and changed between runs of the same program on the
@@ -1208,10 +1329,13 @@ impl Core {
     }
 
     /// One submenu as the whole menu: `driftwm-desktop menu apps`.
-    fn open_named(&mut self, submenu: &str, screen: Option<[f64; 2]>) {
+    fn open_named(&mut self, submenu: &str, target: Option<&str>, screen: Option<[f64; 2]>) {
         self.menus.close_all();
+        // The item travels with the request. `menu icon_size --icon todo.md` asks for one file's
+        // submenu, and dropping the name here made the page answer about the desktop instead:
+        // no mark, no per-item rows, and a submenu that looked like it ignored the icon.
         let (entries, problems) =
-            self.menu_rows(None, |ctx| match menu::build_named(submenu, ctx) {
+            self.menu_rows(target, |ctx| match menu::build_named(submenu, ctx) {
                 Some(rows) => (rows, Vec::new()),
                 None => (Vec::new(), Vec::new()),
             });
@@ -1242,7 +1366,7 @@ impl Core {
             ));
             return;
         }
-        self.show_menu(entries, Root::Desktop, None, screen);
+        self.show_menu(entries, Root::Desktop, target.map(str::to_string), screen);
     }
 
     /// The rows of a menu, with every `when` and dynamic source evaluated
@@ -1282,7 +1406,16 @@ impl Core {
             i18n: &self.i18n,
             visibility,
             item,
-            current_size: self.cfg.desktop.icon_size,
+            // The size the menu is *about*, not the size the config file mentions. Marking the
+            // configured preset in an icon's own menu meant the row lit up where the desktop
+            // default was, while the icon itself was whatever the person had last set it to —
+            // so setting it looked like a row that did nothing.
+            current_size: Some(match name {
+                Some(n) => self.effective_size(n),
+                None => self.positions.default_size,
+            }),
+            default_size: self.positions.default_size,
+            show_hidden: self.show_hidden(),
             client: self.client.as_ref(),
             desktop_dir: &self.paths.desktop_dir,
         };
@@ -1713,21 +1846,8 @@ impl Core {
                     },
                 );
             }
-            Builtin::OpenInFiles | Builtin::Reveal => {
-                if let Err(e) = actions::reveal(&path()) {
-                    self.error(&e.to_string());
-                }
-            }
-            Builtin::OpenTerminalHere => {
-                let dir = if path().is_dir() {
-                    path()
-                } else {
-                    path().parent().map(Path::to_path_buf).unwrap_or_default()
-                };
-                if let Err(e) = actions::open_terminal(&dir, &self.cfg.desktop.terminal) {
-                    self.error(&e.to_string());
-                }
-            }
+            Builtin::OpenInFiles | Builtin::Reveal => self.reveal_at(&path()),
+            Builtin::OpenTerminalHere => self.terminal_at(&path()),
             Builtin::Copy => self.clipboard_offer(&[path()], false),
             Builtin::Cut => self.clipboard_offer(&[path()], true),
             Builtin::Rename => {
@@ -1768,17 +1888,13 @@ impl Core {
             }
             Builtin::ReloadWindow => {
                 if let Some(name) = target {
-                    if self.items.contains_key(&name) {
-                        self.items = store::index(&store::scan(
-                            &self.paths.desktop_dir,
-                            self.show_hidden(),
-                            self.i18n.lang(),
-                        ));
-                        if let Some(item) = self.items.get(&name) {
-                            let item = item.clone();
-                            if let Some(window) = self.window_for(&name) {
-                                window.update(&self.view_for(&item));
-                            }
+                    // A rescan, not a repaint of one window: an icon whose widget went away comes
+                    // back through `sync_windows`, which a hand-rolled update would skip.
+                    self.rescan();
+                    if let Some(item) = self.items.get(&name) {
+                        let item = item.clone();
+                        if let Some(window) = self.window_for(&name) {
+                            window.update(&self.view_for(&item));
                         }
                     }
                 }

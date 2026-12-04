@@ -287,7 +287,7 @@ fn icon_size(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
             label: ctx.i18n.tr(b.label_key(), &[]),
             icon: ctx.spec.menu.show_icons.then(|| b.icon().to_string()),
             kind: MenuKind::Leaf(ActionKind::Builtin(b)),
-            checked: Some(size == ctx.current_size),
+            checked: Some(ctx.current_size == Some(size)),
         })
         .collect()
 }
@@ -568,7 +568,9 @@ mod tests {
                 i18n: &self.i18n,
                 visibility: Visibility::default(),
                 item: None,
-                current_size: IconSize::Md,
+                current_size: Some(IconSize::Md),
+                default_size: IconSize::Md,
+                show_hidden: false,
                 client: None,
                 desktop_dir: &self.dir,
             }
@@ -576,11 +578,28 @@ mod tests {
     }
 
     #[test]
+    fn a_submenu_with_nothing_to_say_marks_nothing() {
+        // An icon with no override and no desktop default is not a reason to guess. A marked row
+        // is a claim about the item under the pointer, and a wrong claim reads as a click that
+        // did nothing.
+        let h = harness();
+        std::fs::create_dir_all(&h.dir).ok();
+        let mut c = h.ctx();
+        c.current_size = None;
+        assert!(
+            submenu(Dynamic::IconSize, &c)
+                .iter()
+                .all(|e| e.checked == Some(false)),
+            "radio rows still, marks none"
+        );
+    }
+
+    #[test]
     fn the_size_submenu_checks_the_current_preset() {
         let h = harness();
         std::fs::create_dir_all(&h.dir).ok();
         let mut c = h.ctx();
-        c.current_size = IconSize::Xl;
+        c.current_size = Some(IconSize::Xl);
         let entries = submenu(Dynamic::IconSize, &c);
         let checked: Vec<(&str, Option<bool>)> = entries
             .iter()

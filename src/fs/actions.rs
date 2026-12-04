@@ -371,11 +371,70 @@ fn strip_desktop(name: &str) -> String {
 /// back to opening its parent directory.
 pub fn reveal(path: &Path) -> Result<()> {
     let uri = gtk4::gio::File::for_path(path).uri().to_string();
-    let parent_ = path.parent().unwrap_or(path);
     if zbus::block_on(show_in_manager("ShowItems", vec![uri.clone()])).is_ok() {
         return Ok(());
     }
-    open_path(parent_)
+    // No file manager answering the portal, so open the folder it lives in. A directory is its
+    // own containing folder: "Open in Files" on a folder that lands one level up is the opposite
+    // of the sentence on the row.
+    let folder = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    open_folder(folder)
+}
+
+/// The file managers we know by name, for a session that registers none with GIO or the portal.
+const FILE_MANAGERS: &[&str] = &[
+    "xdg-open",
+    "gio",
+    "nautilus",
+    "dolphin",
+    "org.kde.dolphin",
+    "thunar",
+    "nemo",
+    "caja",
+    "pcmanfm-qt",
+    "pcmanfm",
+    "loupe",
+    "deepin-file-manager",
+];
+
+/// Open a directory in a file manager: the registered default handler, then `xdg-open`, then
+/// every manager we can name.
+///
+/// The order is the usual one and the failure message is the point: `launch_default_for_uri` is
+/// how GTK opens a folder, and on a session with no default set for `inode/directory` it answers
+/// "no application is registered as suitable" — true, useless, and the reason a row that says
+/// "Open in Files" appears to do nothing.
+pub fn open_folder(dir: &Path) -> Result<()> {
+    let uri = gtk4::gio::File::for_path(dir).uri().to_string();
+    if gtk4::gio::AppInfo::launch_default_for_uri(&uri, None::<&gtk4::gio::AppLaunchContext>)
+        .is_ok()
+    {
+        return Ok(());
+    }
+    let mut missing: Vec<&str> = Vec::new();
+    for program in FILE_MANAGERS {
+        if !installed(program) {
+            missing.push(program);
+            continue;
+        }
+        let argv: Vec<String> = if *program == "gio" {
+            vec!["gio".into(), "open".into(), uri.clone()]
+        } else {
+            vec![(*program).into(), dir.to_string_lossy().into_owned()]
+        };
+        if spawn_detached(&argv, Some(dir)).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(Error::other(format!(
+        "no file manager to open {}: nothing among {} is installed",
+        dir.display(),
+        missing.join(", ")
+    )))
 }
 
 /// The native properties dialog, via `ShowItemProperties`, else reveal.
@@ -402,56 +461,158 @@ async fn show_in_manager(method: &str, uris: Vec<String>) -> std::result::Result
 
 /// A terminal in a directory: the portal-free ladder is `$TERMINAL`, then
 /// `[desktop] terminal`, then the usual suspects (§9.3).
+/// Is `program` something we could run? A name on `$PATH`, or an absolute path that exists.
+///
+/// Worth asking before spawning: a configured terminal that is not installed is the commonest
+/// way this fails, and the honest answer is to try the next candidate rather than to hand back
+/// `No such file or directory` and call the row broken.
+pub fn installed(program: &str) -> bool {
+    if program.contains('/') {
+        return std::path::Path::new(program).exists();
+    }
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|dir| {
+        let candidate = dir.join(program);
+        candidate.is_file()
+            && std::fs::metadata(&candidate)
+                .map(|m| {
+                    use std::os::unix::fs::PermissionsExt;
+                    m.permissions().mode() & 0o111 != 0
+                })
+                .unwrap_or(false)
+    })
+}
+
+/// Terminals we know how to ask for a working directory. `None` means the program takes none and
+/// is started *in* the directory instead, which most of them honour.
+const TERMINALS: &[(&str, Option<&str>)] = &[
+    ("foot", Some("--working-directory")),
+    ("alacritty", Some("--working-directory")),
+    ("kitty", Some("--directory")),
+    ("konsole", Some("--workdir")),
+    ("gnome-terminal", Some("--working-directory")),
+    ("xfce4-terminal", Some("--working-directory")),
+    ("mate-terminal", Some("--working-directory")),
+    ("tilix", Some("--working-directory")),
+    ("terminator", Some("--working-directory")),
+    ("ghostty", Some("--working-dir")),
+    ("terminology", None),
+    ("weston-terminal", None),
+    ("xterm", None),
+];
+
+/// Every way we know of opening a terminal in `dir`, best guess first.
+///
+/// Pure, because "which terminal, in what order" is the whole behaviour of the row and nobody
+/// should have to install fourteen terminals to find out what it decided.
+pub fn terminal_candidates(configured: &str, env: Option<&str>, dir: &Path) -> Vec<Vec<String>> {
+    let here = dir.to_string_lossy().into_owned();
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut push = |argv: Vec<String>| {
+        if argv.first().is_some_and(|p| !p.is_empty()) && !out.contains(&argv) {
+            out.push(argv);
+        }
+    };
+    // Named first, exactly as typed — the person may have put the flags they need in the string,
+    // and adding ours to a command line that does not expect them is how a terminal opens with an
+    // argument error instead of opening. The directory still reaches it, because every candidate
+    // is spawned with `dir` as its working directory.
+    for spec in [configured.trim(), env.unwrap_or("").trim()] {
+        if !spec.is_empty() {
+            push(spec.split_whitespace().map(str::to_string).collect());
+        }
+    }
+    push(vec!["xdg-terminal-exec".into(), here.clone()]);
+    push(vec![
+        "gio".into(),
+        "open".into(),
+        format!("x-scheme-handler/terminal:cwd={here}"),
+    ]);
+    // `wezterm` wants its directory before the subcommand, so it does not fit the table.
+    push(vec![
+        "wezterm".into(),
+        "--cwd".into(),
+        here.clone(),
+        "start".into(),
+    ]);
+    for (program, flag) in TERMINALS {
+        push(match flag {
+            Some(flag) => vec![(*program).into(), format!("{flag}={here}")],
+            None => vec![(*program).into()],
+        });
+    }
+    out
+}
+
+/// The index of the first candidate whose program is installed. Selection is its own step so the
+/// order can be tested without a machine that has every terminal on it.
+pub fn first_installed(candidates: &[Vec<String>]) -> Option<usize> {
+    candidates
+        .iter()
+        .position(|argv| argv.first().map(|p| installed(p)).unwrap_or(false))
+}
+
+/// Try the candidates in order, skipping what is not installed, and say what was found.
+///
+/// The two injections are the point: "konsole is missing, foot is installed" is a case that has
+/// to be tested, and there is no machine with every terminal on it. Without the seam the only
+/// assertion available is whatever this one box happens to have installed.
+pub fn try_terminals(
+    candidates: &[Vec<String>],
+    dir: &Path,
+    have: &dyn Fn(&str) -> bool,
+    spawn: &dyn Fn(&[String]) -> Result<()>,
+) -> Result<Vec<String>> {
+    let mut absent: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    for argv in candidates {
+        let Some(program) = argv.first() else {
+            continue;
+        };
+        if !have(program) {
+            // Once each. The configured `konsole` and the known `konsole --workdir=…` are two
+            // candidates and one name, and a message that says konsole twice reads like the
+            // search stopped early.
+            if !absent.iter().any(|seen| seen == program) {
+                absent.push(program.clone());
+            }
+            continue;
+        }
+        match spawn(argv) {
+            Ok(()) => return Ok(argv.clone()),
+            Err(e) => failed.push(format!("{} ({e})", argv.join(" "))),
+        }
+    }
+    if failed.is_empty() {
+        Err(Error::other(format!(
+            "no terminal to open {}: none of {} is installed. Name one with [desktop] terminal, or set $TERMINAL",
+            dir.display(),
+            absent.join(", ")
+        )))
+    } else {
+        Err(Error::other(format!(
+            "no terminal would start in {}: {}",
+            dir.display(),
+            failed.join("; ")
+        )))
+    }
+}
+
+/// Open a terminal in `dir`.
+///
+/// The configured terminal is tried first and, when it is missing, the search continues instead
+/// of stopping: `terminal = "konsole"` on a machine without konsole used to be the end of the
+/// row — one line in the log, nothing on the canvas. A terminal that is installed but refuses to
+/// start moves on to the next candidate too, and a walk through the whole list reports what it
+/// looked for rather than the first `No such file or directory`.
 pub fn open_terminal(dir: &Path, configured: &str) -> Result<()> {
-    let candidates: Vec<(String, Vec<String>)> = vec![
-        (
-            "xdg-terminal-exec".into(),
-            vec![dir.to_string_lossy().into_owned()],
-        ),
-        (
-            "gio".into(),
-            vec![
-                "open".into(),
-                format!("x-scheme-handler/terminal:cwd={}", dir.display()),
-            ],
-        ),
-    ];
-    let configured = configured.trim();
-    if !configured.is_empty() {
-        let mut it = configured.split_whitespace();
-        let program = it.next().unwrap_or("").to_string();
-        if !program.is_empty() {
-            return spawn_detached(
-                &std::iter::once(program)
-                    .chain(it.map(|s| s.to_string()))
-                    .collect::<Vec<_>>(),
-                Some(dir),
-            );
-        }
-    }
-    if let Some(term) = std::env::var_os("TERMINAL").filter(|t| !t.is_empty()) {
-        let argv: Vec<String> = term
-            .to_string_lossy()
-            .split_whitespace()
-            .map(|s| s.to_string())
-            .collect();
-        if !argv.is_empty() {
-            return spawn_detached(&argv, Some(dir));
-        }
-    }
-    let mut last: Option<Error> = None;
-    for (program, args) in candidates {
-        match spawn_detached(
-            &std::iter::once(program.clone())
-                .chain(args)
-                .collect::<Vec<_>>(),
-            Some(dir),
-        ) {
-            Ok(()) => return Ok(()),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last.unwrap_or_else(|| Error::other("no terminal to open")))
+    let env = std::env::var_os("TERMINAL")
+        .map(|t| t.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let candidates = terminal_candidates(configured, Some(&env), dir);
+    try_terminals(&candidates, dir, &|program| installed(program), &|argv| {
+        spawn_detached(argv, Some(dir))
+    })
+    .map(|_| ())
 }
 
 /// Spawn detached, unawaited, with the child's stdio dropped.
@@ -595,10 +756,74 @@ mod tests {
     #[test]
     fn a_configured_terminal_is_used_verbatim() {
         let dir = sandbox("term");
-        // `true` cannot open a terminal, but it proves the configured form wins and that
-        // the argv is passed through with the directory as cwd.
+        // `true` cannot open a terminal, but it proves the configured form wins and that the
+        // argv is passed through with the directory as the child's working directory.
         assert!(open_terminal(&dir, "true").is_ok());
-        assert!(open_terminal(&dir, "definitely-not-a-terminal").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_terminal_is_a_reason_to_keep_looking() {
+        // The bug this holds: `terminal = "konsole"` on a machine with no konsole returned
+        // `cannot run konsole: No such file or directory` and stopped, so the row looked broken
+        // and no second candidate was ever tried.
+        let dir = sandbox("term-fall");
+        let candidates = terminal_candidates("konsole", Some("foot"), &dir);
+        let have = |p: &str| p != "konsole" && p != "foot" && p != "wezterm" && p != "gio";
+        let asked = std::cell::RefCell::new(Vec::new());
+        let spawn = |argv: &[String]| {
+            asked.borrow_mut().push(argv[0].clone());
+            if argv[0] == "alacritty" {
+                Ok(())
+            } else {
+                Err(Error::other("cannot run"))
+            }
+        };
+        let won = try_terminals(&candidates, &dir, &have, &spawn).expect("a terminal is found");
+        assert_eq!(won[0], "alacritty");
+        let asked = asked.borrow();
+        assert!(
+            !asked.contains(&"konsole".to_string()),
+            "not installed, not spawned"
+        );
+        assert!(!asked.contains(&"foot".to_string()), "same for $TERMINAL");
+        assert!(asked.len() > 1, "the search went past the first guess");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_terminal_order_puts_the_named_one_first_and_the_directory_everywhere() {
+        let dir = Path::new("/tmp/somewhere odd");
+        let cands = terminal_candidates("tilix -e fish", Some("kitty"), dir);
+        assert_eq!(
+            cands[0],
+            vec!["tilix", "-e", "fish"],
+            "as typed, not rewritten"
+        );
+        assert_eq!(cands[1][0], "kitty");
+        assert!(cands.iter().any(|a| a[0] == "xdg-terminal-exec"));
+        assert!(cands
+            .iter()
+            .any(|a| a.join(" ").contains("x-scheme-handler/terminal")));
+        // Every candidate that takes a directory at all carries it, quoting and all.
+        let with_dir = cands
+            .iter()
+            .filter(|a| a.iter().any(|arg| arg.contains("somewhere odd")))
+            .count();
+        assert!(with_dir >= 10, "{with_dir} candidates carry the directory");
+    }
+
+    #[test]
+    fn nothing_installed_says_so_with_the_names() {
+        let dir = sandbox("term-none");
+        let candidates = terminal_candidates("", None, &dir);
+        let err = try_terminals(&candidates, &dir, &|_| false, &|_| Err(Error::other("no")))
+            .expect_err("nothing is installed");
+        let text = err.to_string();
+        assert!(
+            text.contains("xterm") && text.contains("installed"),
+            "{text}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

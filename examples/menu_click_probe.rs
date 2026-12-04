@@ -55,7 +55,9 @@ fn main() {
             ..Default::default()
         },
         item: None,
-        current_size: IconSize::Md,
+        current_size: Some(IconSize::Md),
+        default_size: IconSize::Md,
+        show_hidden: true,
         client: None,
         desktop_dir: std::path::Path::new("/tmp"),
     };

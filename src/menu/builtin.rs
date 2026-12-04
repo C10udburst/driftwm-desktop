@@ -215,6 +215,12 @@ impl Builtin {
     }
 
     /// Size presets are rendered as radio items with the current size checked.
+    /// Rows that flip a setting of the desktop and can therefore show which way it is set.
+    /// These are drawn with a tick of their own, never as a member of a radio group.
+    pub fn is_toggle(self) -> bool {
+        matches!(self, Builtin::ToggleHidden)
+    }
+
     pub fn is_size_radio(self) -> bool {
         matches!(
             self,
