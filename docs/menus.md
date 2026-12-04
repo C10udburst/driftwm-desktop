@@ -29,8 +29,7 @@ shrubbery: `config-check` names the key and the row.
 | `action` | a built-in verb, from the table below |
 | `label` | `"New Folder"` or `{ en = "New Folder", pl = "Nowy folder" }`; a built-in's label is already translated |
 | `icon` | themed icon name; a built-in has a sensible one |
-| `when` | hide the row unless this condition holds |
-| `enabled` | grey the row out unless this condition holds |
+| `when` | do not draw the row unless this condition holds |
 | `exec` | a command string to run; `%-codes` expand first |
 | `argv` | the same command as an array, when arguments contain spaces |
 | `cwd` | working directory for `exec` / `argv` |
@@ -43,9 +42,14 @@ row that does nothing is a bug someone has to find by clicking.
 
 ### Conditions
 
-`when` and `enabled` take one of seven words. They are not an expression language, and that is
-deliberate: every combination anyone has asked for so far is a row scoped one way or another,
-which two rows do more clearly.
+`when` takes one of seven words. It is not an expression language, and that is deliberate: every
+combination anyone has asked for so far is a row scoped one way or another, which two rows do
+more clearly.
+
+There is no second key for greying a row out, and there used to be one. A row that cannot be used
+should not be in the way: "Paste" sitting insensitive over an empty clipboard is a line every
+person reads on the way to the rows they can use, on every open, forever. `when` decides whether
+a row exists, and that is the whole decision.
 
 | condition | on the canvas menu | on an icon menu |
 | --- | --- | --- |

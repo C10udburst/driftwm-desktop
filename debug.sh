@@ -13,6 +13,7 @@
 #   ./debug.sh msg ARGS    any `driftwm msg` command against the debug instance
 #   ./debug.sh menu        ask the running instance to open the desktop context menu
 #   ./debug.sh dialogs     drive the dialogs' buttons; check each answers and closes
+#   ./debug.sh menuclick   click every menu row, submenu pages included; report dead rows
 #   ./debug.sh apps        print what GIO sees, per MIME type
 #   ./debug.sh shell       interactive shell with the stack's environment loaded
 #   ./debug.sh smoke       up + app + settle + state + shot, then down (KEEP=1 to leave up)
@@ -242,6 +243,13 @@ cmd_dialogs() { # GTK4 only activates a button through its click gesture, so the
   ./target/debug/examples/dialog_probe
 }
 
+cmd_menu_click() { # does a row a person clicks tell the desktop? Rows on submenu pages and
+  # radio rows (icon size) can only be answered by clicking a real rendered surface.
+  load_env
+  cargo build --example menu_click_probe --quiet || return 1
+  ./target/debug/examples/menu_click_probe "${1:-}"
+}
+
 cmd_apps() { # an empty "Open With" is usually a fact about the session, not the app
   load_env
   cargo build --example apps_probe --quiet || return 1
@@ -351,6 +359,7 @@ case "${1:-help}" in
   shot)   cmd_shot "${2:-}" ;;
   shotw)  cmd_shot_window "${2:-}" ;;
   dialogs) cmd_dialogs ;;
+  menuclick) cmd_menu_click "${2:-}" ;;
   apps)   cmd_apps ;;
   state)  cmd_state ;;
   msg)    shift; cmd_msg "$@" ;;

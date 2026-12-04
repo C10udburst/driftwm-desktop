@@ -179,8 +179,11 @@ autostart = ["driftwm-desktop"]
 | `$(xdg-user-dir DESKTOP)` | the icons themselves |
 
 Neither file is required. With no config the compiled-in defaults are used — and those
-defaults *are* the shipped TOML, so `config init` writes exactly what a desktop with no file
-does today:
+defaults *are* the shipped TOML, so `config-init` writes exactly what a desktop with no file
+does today. The state file is written atomically, compactly, and with any field this build
+does not know left in place, so a newer desktop's file survives a downgrade. A name that has
+left the directory keeps its slot: delete a file and restore it a month later and it comes
+back where you had it, which is the one thing here worth remembering longer than it exists.
 
 ```console
 $ driftwm-desktop config-init            # refuses to touch an existing file; --force overrides
@@ -198,6 +201,7 @@ A short tour of the settings:
 lang = "auto"                # or "en", "pl", any locale code
 icon_size = "md"             # sm | md | lg | xl
 show_hidden = false          # dotfiles on the desktop
+icon_backing = 0.0           # 0.0–1.0: a plate behind every icon, in the text's own colour
 terminal = ""                # last resort for "open a terminal here", after the portal
 icon_theme = ""              # follow the system unless named
 gtk_theme = ""               # must ship gtk-4.0/gtk.css to be used at all
@@ -216,7 +220,12 @@ action = "new_folder"
 label = { en = "Zoom to fit", pl = "Dopasuj zoom" }
 exec  = "driftwm msg action zoom-to-fit"   # any command string; %-codes expand first
 when  = "desktop"                           # always | file | dir | desktop | clip | selected | never
-enabled = "clip"                            # greyed out unless the clipboard answers
+```
+
+`when` is the only condition a row answers to, and what it does is *not draw the row*. There is
+no greyed-out state: "Paste" over an empty clipboard used to sit there insensitive, which is a
+line every person reads on the way to the rows they can use, on every open, forever. Write
+`when = "clip"` and it is simply not there until there is something to paste.
 ```
 
 `--desktop-dir` points a run (and its state) at another directory, which is the easiest way to
@@ -315,7 +324,7 @@ $ driftwm-desktop doctor
 | A dialog will not close, or its buttons do nothing | that window is furniture: the rule matches dialogs too. Narrow it by title (see above) |
 | A menu opens in the middle of the screen instead of at the pointer | there is no compositor socket, so nothing could place it |
 | A menu opens and shows nothing | its popup was anchored to a window the compositor will not focus, so the grab was refused and the menu closed itself instantly. Menus hang from their own 1×1 anchor for exactly this reason; a rule that makes `driftwm.desktop.menu` unfocusable brings it back |
-| Paste does nothing | A copy made *here* always pastes: the desktop remembers what it offered and hands that back while GTK says it still owns the selection. A copy made in another client is the hard case — Wayland shows a clipboard's bytes only to the client holding the keyboard, so the menu has to be the focused one. The journal names the formats that were visible and whether a read timed out |
+| Paste does nothing | A copy made *here* always pastes: the desktop remembers what it offered and hands it back while GTK says it still owns the selection. A copy made in another client is the hard case — Wayland shows a clipboard's bytes only to the client holding the keyboard, and icons are furniture the compositor will not focus — so the desktop briefly maps a 1×1 window, takes the seat, and reads from that. The journal names the formats that were visible and whether a read timed out |
 | The desktop is empty but the directory is not | `config-path --json` prints the directory actually in use; `user-dirs.dirs` is read with `$HOME/…` and `~/…` both understood |
 
 Logs go to the journal (or `--log-file`). `RUST_LOG=driftwm_desktop=debug` turns on the

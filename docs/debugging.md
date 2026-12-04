@@ -123,6 +123,15 @@ geometry measured on them is correct, but do not trust "it looks upside-down" as
 do not compare two screenshots' vertical positions without flipping one. A per-window capture
 (`./debug.sh shotw`) is not flipped, so when orientation matters, capture the window.
 
+**Another application's clipboard cannot be held here.** `wl-copy --foreground`, the obvious way
+to own a selection while the desktop reads it, dies within seconds against this nested stack with
+`wl_display_dispatch: Broken pipe` — the compositor on the way to weston does not keep a data
+source alive. So a paste of *someone else's* copy is not testable in the sandbox, and neither is
+the failure mode that matters: a client that is not focused and therefore never shown the bytes.
+What is testable, and tested, is the desktop's own copy (answered from memory), the refusal to
+read one's own selection (which would park the loop), and the borrowed 1×1 window a foreign read
+maps in order to hold the keyboard while asking.
+
 **Icon themes may be missing**, which is why icons in these screenshots are grey placeholders.
 Icon *resolution* is tested in unit tests against names, not against this machine.
 
@@ -138,6 +147,7 @@ the answer depends on a live compositor, a live application database, or GTK's r
 | `apps_probe` | why is the application list empty | prints `XDG_DATA_HOME`, `XDG_DATA_DIRS`, the MIME database, `all()`, `all_for_type()`, the default handler |
 | `clip_probe` | what does the clipboard advertise, and what comes back when asked | offers a URI list, reads it back, prints the mime types and the answer |
 | `popup_probe` | does a `GtkPopover` follow a window the compositor moves | the spike that decided menus should be popups |
+| `menu_click_probe` | does a row a person clicks actually tell the desktop — including a row on a submenu page, and a radio row | builds the shipped menu, renders the real surface, emits `clicked` on every button and prints which ones did nothing |
 
 ```console
 $ cargo run --example menu_dump

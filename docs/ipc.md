@@ -41,10 +41,16 @@ file, `Status`, or the log.
 
 ### `Status`
 
+`items` counts what the desktop directory holds after filters, `hidden` is whether the icons are
+shown at all, and `selected` is how many icons the desktop is holding selected — the one number
+a compositor cannot read for itself, which is why `copy --selected` exists rather than a keybinding
+that names files.
+
 ```json
 {
   "items": 6,
   "hidden": false,
+  "selected": 0,
   "icon_size": "md",
   "desktop_dir": "/home/me/Desktop",
   "state_file": "/home/me/.local/state/driftwm-desktop.json",
@@ -89,6 +95,9 @@ running desktop or a bus.
 | `cut A` | `{"command":"copy","args":{"names":["a.txt"],"cut":true}}` |
 | `copy --selected` | `{"command":"copy_selection","args":{"cut":false}}` |
 | `cut --selected` | `{"command":"copy_selection","args":{"cut":true}}` |
+| `select-all` | `{"command":"select_all"}` |
+| `deselect` | `{"command":"deselect"}` |
+| `select-rect X0 Y0 X1 Y1` | `{"command":"select_rect","args":{"corners":[-100.0,200.0,100.0,-200.0]}}` — either corner order; an icon is inside when its centre is |
 | `icon-size lg` | `{"command":"icon_size","args":{"size":"lg"}}` |
 | `icon-size notes.txt lg` | `{"command":"icon_size","args":{"name":"notes.txt","size":"lg"}}` |
 | `icon-size notes.txt` | `{"command":"icon_size","args":{"name":"notes.txt"}}` — ask, don't set |
@@ -96,7 +105,7 @@ running desktop or a bus.
 | `launch X --action new-window` | `{"command":"launch","args":{"name":"firefox.desktop","action":"new-window"}}` |
 | `open-with NAME` | `{"command":"open_with","args":{"name":"report.pdf"}}` — the chooser, no menu needed |
 | `move-to NAME X Y` | `{"command":"move_to","args":{"name":"notes.txt","at":[-210,150]}}` |
-| `config check` | `{"command":"config_check"}` |
+| `config_check` | `{"command":"config_check"}` — the CLI's `config-check` reads the file itself and needs no running instance, so this form exists for a compositor that wants to ask the desktop which config *it* loaded |
 
 A submenu can be the whole menu: `driftwm-desktop menu apps` opens the applications list and
 stops there, which is what a launcher keybinding wants. The name is either one of the built-in
@@ -107,8 +116,7 @@ names which do exist.
 `menu`'s point is a **canvas** point — the same units `move-to` takes, Y-up — because the
 window that draws the menu is placed by the compositor on the canvas, not on a screen. The
 surface has no way to know which output the pointer was over, and on a canvas that question
-has no answer: the canvas spans them all.
-the same space `driftwm msg move` takes.
+has no answer: the canvas spans them all. It is the same space `driftwm msg move` takes.
 
 ## From a shell
 
