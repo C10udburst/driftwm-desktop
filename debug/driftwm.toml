@@ -27,7 +27,9 @@ decoration = "none"
 app_id        = "driftwm.desktop.dialog"
 focus_on_open = true
 
-# Desktop context menu window (§9.7 of PLAN.md).
+# The 1×1 window a menu's popup hangs from (§9.7 of PLAN.md). It must stay focusable: a
+# popup whose parent cannot take focus is refused its grab and pops straight back down,
+# drawing nothing.
 [[window_rules]]
 app_id        = "driftwm.desktop.menu"
 focus_on_open = true

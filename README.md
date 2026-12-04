@@ -51,9 +51,16 @@ compositor ended up at, which is the position a user dragged to.
 **Menus**
 - Both menus are TOML: labels, icons, order, enable conditions, translations. Nothing about
   them is compiled in — the compiled-in default *is* that file.
-- Submenus nest as deep as the config goes (`Apps > Office > …`). A submenu is a page of the
-  one menu window, because a compositor that owns the canvas answers a nested popup with a
-  refusal, and the desktop menu has to be openable from a canvas point, which no Wayland
+- Menus are **popup surfaces**, not windows: a menu is a `GtkPopover`, which is a real
+  `xdg_popup`, so driftwm draws no frame around it, the window list never hears about it, and a
+  click anywhere else closes it. A popup needs a parent surface and a canvas belongs to the
+  compositor, so each menu hangs from a 1×1 window of the desktop's own that the compositor
+  moves to the requested canvas point before the popup is raised. It is titled
+  `driftwm-desktop-menu-*`, so a window rule can hold it out of the way, and it is destroyed
+  when the menu closes.
+- Submenus nest as deep as the config goes (`Apps > Office > …`). A submenu is a *page* of the
+  one menu surface rather than a second popup: a popup inside a popup is a second grab on a
+  canvas the compositor owns, and the depth of a page costs nothing but a Back row.
   client can place a popup at.
 - Anything driftwm-related in a menu is a command string with `%`-codes (`%path%`,
   `%canvas_x%`, `%desktop%`, `%zoom%`, …), so a new compositor capability needs no release
@@ -138,10 +145,12 @@ decoration = "none"
 icons cannot be moved by hand.
 
 Windows are named so a rule can be narrower than "everything this program opens". Icons carry
-a `driftwm-desktop-icon-*` title, menus `driftwm-desktop-menu-*`, and dialogs their own human
-titles ("Rename", "New Folder"). Narrowing is worth doing: a rule that matches the desktop's
-windows broadly also catches its dialogs, and a dialog made into furniture has no keyboard
-focus and no close button.
+a `driftwm-desktop-icon-*` title, the 1×1 window a menu's popup hangs from carries
+`driftwm-desktop-menu-*`, and dialogs their own human titles ("Rename", "New Folder").
+Narrowing is worth doing: a rule that matches the desktop's windows broadly also catches its
+dialogs, and a dialog made into furniture has no keyboard focus and no close button. It should
+not make the menu anchor unfocusable either — a popup whose parent cannot be focused is refused
+its grab and closes itself without drawing a row.
 
 ```toml
 [[window_rules]]
@@ -226,6 +235,7 @@ $ driftwm-desktop --help
 | `refresh` | re-read the desktop directory now |
 | `rearrange`, `reset-grid`, `restore NAME` | layout, and forgetting one placement |
 | `menu [SUBMENU]`, `menu --icon NAME`, `menu --at X Y` | open a menu; `menu apps` opens one submenu as the whole menu |
+| `open-with NAME` | the chooser for which application should open this file |
 | `select-all`, `deselect`, `select-rect X0 Y0 X1 Y1` | selection, for the compositor to drive |
 | `copy [NAMES]`, `cut [NAMES]`, `copy --selected`, `paste` | clipboard |
 | `icon-size [NAME] [PRESET]` | read or set a preset; `all` means every item |
@@ -303,6 +313,7 @@ $ driftwm-desktop doctor
 | Icons appear as ordinary windows, in Alt-Tab | the widget rule did not match — `doctor`'s `widget-rule` check prints the exact rule to add |
 | A dialog will not close, or its buttons do nothing | that window is furniture: the rule matches dialogs too. Narrow it by title (see above) |
 | A menu opens in the middle of the screen instead of at the pointer | there is no compositor socket, so nothing could place it |
+| A menu opens and shows nothing | its popup was anchored to a window the compositor will not focus, so the grab was refused and the menu closed itself instantly. Menus hang from their own 1×1 anchor for exactly this reason; a rule that makes `driftwm.desktop.menu` unfocusable brings it back |
 | Paste does nothing | Wayland shows a clipboard's contents only to the client holding the keyboard. The journal says which formats were visible; a menu the compositor has focused can read them, a terminal cannot |
 | The desktop is empty but the directory is not | `config-path --json` prints the directory actually in use; `user-dirs.dirs` is read with `$HOME/…` and `~/…` both understood |
 

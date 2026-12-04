@@ -341,16 +341,28 @@ Radio icon-size entries use stateful actions with a target value (§6), so the c
 theme's business, not ours. Separators are `gio::Menu::append_section`. Headers are labels with no
 action (`"label"` only, which `PopoverMenu` renders as a section heading).
 
-* **Per-icon menu** — `gtk::PopoverMenu` parented to the icon window, `popup_at_widget` with
-  `POINT_LEFT`/`ALIGN_START`; a real press and serial exist there.
-* **Desktop (canvas) menu** — the canvas has no seat grab and no widget of ours, so the menu opens
-  from a 1×1 helper surface parked at the requested canvas point. On Wayland a `Gtk::Popover` is an
-  `xdg_popup`, which driftwm already tracks for dismissal (`handlers/xdg_shell.rs:691`);
-  `set_autohide(true)` gives Escape/focus-out/click-away for free.
-* **SPIKE (M4)**: confirm the anchored popover is placed where the cursor was (not at 0,0 and not
-  clipped) and auto-closes without a grab under headless driftwm. If it mis-places, clips or never
-  closes, the same `Vec<MenuEntry>` drops into the `driftwm.desktop.menu` real-window shell
-  (`ui/menus.rs::popup_free`) — a presentation swap only, no engine change.
+* **Both menus are popups, anchored to a helper surface of our own.** `gtk::Popover` is an
+  `xdg_popup` on Wayland, which driftwm tracks for dismissal (`handlers/xdg_shell.rs:691`), so
+  `set_autohide(true)` gives Escape, focus-out and click-away for free and the compositor draws
+  no frame. The canvas has no widget of ours, so the desktop menu opens from a 1×1 window parked
+  at the requested canvas point — titled `driftwm-desktop-menu-*`, so a window rule can reach it.
+* **Not parented to the icon** (this is where the plan was wrong). The obvious parent for an
+  icon's menu is the icon's own window, and the icon windows are `widget = "movable"` —
+  compositor furniture that will not be given keyboard focus. An autohide popover grabs the
+  pointer, the grab is refused for an unfocusable parent, and GTK pops the menu straight back
+  down: it opens and draws nothing at all. Measured against a nested driftwm. So an icon's menu
+  uses the same owned 1×1 anchor, moved to the icon's cell, which is where the menu should appear
+  anyway. A window rule must not make `driftwm.desktop.menu` unfocusable or this bug returns.
+* **Submenus are pages, not nested popups.** A popup inside a popup is a second grab on a canvas
+  the compositor owns; `ui::menus::pages` turns each level of the row tree into a named page of
+  one `gtk::Stack`, with a Back row named for the page it leads to. Depth is then free.
+* **SPIKE (M4) — done.** Confirmed against a headless driftwm with a GL renderer: a popover on a
+  mapped 1×1 parent renders, follows the parent when the compositor moves it, and closes itself.
+  An earlier attempt failed with `surface missing from known popups`, which was ours: the helper
+  window was mapped at `0x0`, so there was no surface for a positioner to hang anything off. The
+  real-window shell (`ui/menus.rs::popup_free`) remains as the fallback when there is no
+  compositor socket to place anything with, and shares `page_stack` with the popup so a row
+  cannot behave differently between the two.
 
 ### D8 — icons, MIME, text metrics
 
@@ -1061,12 +1073,52 @@ footprint ever matters more than the native theme.
 | --- | --- |
 | GUI stack | **GTK 4 via gtk4-rs, pure Rust, no C++** — evidence and the alternatives measured in `docs/gui-framework.md`; cxx-Qt dropped because rustc 1.95 rejects its generated `include!` (unfixed upstream); egui/iced dropped because winit has no drag source and their clipboards are text-only |
 | Fallback ladder if GTK fails a spike | Qt 6 with a plain `cxx` bridge (C++ shell, no Rust-side QObjects) → raw `wayland-client` icon surfaces |
-| Canvas menu rendering | **`gtk::PopoverMenu`** from a `gio::Menu` model; if M4 shows it clipped, misplaced, or unable to auto-close without a grab, fall back to the `driftwm.desktop.menu` real window (D7) |
+| Canvas menu rendering | **`gtk::Popover`** — a real `xdg_popup` — anchored to a 1×1 window of our own that the compositor places. Submenus are pages, not nested popups. Measured, not assumed: see D7 |
 | Icon size presets | `sm/md/lg/xl` = 32/48/72/96 accepted, `md` as the default (§6) |
 | Icon app_id | stays **`driftwm.desktop`** — compatible with existing users' rules and the current README; the auxiliary ids are `driftwm.desktop.dialog` and `driftwm.desktop.menu`; mechanism = `AppIdGuard` (D4) |
 | Polling fallback for state | **none**. The subscription is a hard requirement; no `--no-subscribe` flag, no `msg state` polling |
 | Dotfiles | respected (skipped) by default, configurable via `[desktop] show_hidden` and the `toggle_hidden` menu action / `ToggleHidden` IPC method |
 | Metadata/MIME/icon stack | GLib's own: `gio::DesktopAppInfo`, `gio::ContentType`, `gtk::IconTheme` — no second parser |
 
-Remaining unknowns are all `SPIKE`s with a milestone attached (M1 `begin_move` serial, M4 popover
-anchoring, M5 clipboard MIME fidelity), not open design questions.
+All three `SPIKE`s were run against a real nested driftwm and are closed: `begin_move` reaches the
+compositor as `move_request` (M1), popover anchoring works from a mapped 1×1 parent — the failure
+recorded earlier was a `0x0` parent, our bug (M4), and the clipboard round-trips both formats
+against `gio` consumers (M5).
+
+### 18.1 As-built, where the build disagreed with the plan
+
+Four things the plan said that turned out to be wrong in ways worth recording, each measured
+against a running compositor rather than reasoned about:
+
+* **Window titles are a join key, and one line kept overwriting it.** `Window::set_app_id` is
+  write-once in GTK4, so `AppId`/`AppIdGuard` set it at construction. The icon window then had
+  `set_title(name)` applied to show the file name, which replaced `driftwm-desktop-icon-<name>`
+  with `<name>`, so `ui::icon_name_of` matched nothing: no window was read as an icon, so none
+  was placed, none was selected, and nothing was saved. Icons looked unfixed rather than
+  mislabelled. The title is now set once, in the builder, and the file name lives in the label
+  widget and in the `AppId`-keyed lookup.
+* **Occupancy cannot be exact point equality.** Two icons land in the same cell whenever the
+  camera moves between their placements, because the first free slot is computed against
+  positions that are already stale. `first_free_slot` now asks whether anything stands within
+  half a cell of the slot centre (`model/grid.rs`).
+* **A compositor position report is not a fact about intent.** `Placements` (`model/placement.rs`)
+  is a small state machine — `Asking`, `AtRest`, `GivenUp` — that separates "not honoured yet",
+  which must be reasserted, from "the user moved this", which must be adopted, from "settled",
+  which is the only moment a position may be written to state. Without it, transient `(0, 0)`
+  configure positions were saved as layout and icons piled up.
+* **`place_menu` never ran.** It read the snapshot mailbox that `on_snapshot` had already emptied
+  to get there, so it answered `None` on every frame and every menu opened wherever the
+  compositor felt like putting it, while the log reported `sent: menu`. It now takes the snapshot
+  being processed.
+
+Two omissions are deliberate:
+
+* **M8, the NDJSON socket, is not built.** The plan allowed a second transport for tools that
+  cannot speak D-Bus. Every verb that plan wanted is reachable as `driftwm-desktop <verb>`, which
+  speaks D-Bus once and exits; a second listener would be a second thing to secure for no added
+  capability. The NDJSON fixtures in `tests/` still exercise the client half.
+* **Signals quit through the UI thread, not a flag.** `signal_hook::flag::register` sets an
+  `AtomicBool` that nothing polled, so `SIGTERM` stopped the bus and left the process running
+  without a session bus — the layout was lost on the eventual kill. A dedicated thread blocks on
+  `SIGINT`/`SIGTERM` and queues `UiInbound::Quit`, so the UI thread runs `Core::quit()`, which
+  saves positions before leaving the loop.
