@@ -80,9 +80,16 @@ impl MenuSurface {
                 owns_anchor,
                 ..
             } => {
+                // `popdown` releases the grab, which is the part that has to happen now.
+                // Destroying the anchor inside a click on one of its descendants would be
+                // destroying the widget the signal is still walking up from, so that waits for
+                // the idle, by which time the click is long finished.
                 popover.popdown();
                 if *owns_anchor {
-                    anchor.destroy();
+                    // Out of sight immediately, destroyed once the click has finished walking.
+                    anchor.set_visible(false);
+                    let anchor = anchor.clone();
+                    gtk4::glib::idle_add_local_once(move || anchor.destroy());
                 }
             }
         }
@@ -453,12 +460,16 @@ fn item_row(
     let group = group.clone();
     let action = action.to_string();
     btn.connect_clicked(move |_| {
+        // Dismiss first, then act — and the order is not cosmetic. An autohide popover holds a
+        // pointer grab, and a modal dialog that opens inside that grab cannot take focus, so
+        // `Rename`, `Open With` and `New launcher` appeared on screen deaf to the keyboard and
+        // uncloseable, which is precisely what the user reported. Letting go of the menu first
+        // hands the seat to whatever the row opens.
+        close();
         // The row's name carries the group (`desk.a12`); the group the widget holds is that
         // same group, so the bare name is what activates.
         let bare = action.split_once('.').map(|(_, n)| n).unwrap_or(&action);
         group.activate_action(bare, None);
-        // Then get out of the way — popdown or window close, whichever surface this is on.
-        close();
     });
     btn
 }
