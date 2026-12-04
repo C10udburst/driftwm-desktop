@@ -183,12 +183,13 @@ defaults *are* the shipped TOML, so `config init` writes exactly what a desktop 
 does today:
 
 ```console
-$ driftwm-desktop config init            # refuses to touch an existing file; --force overrides
-$ driftwm-desktop config check           # every problem in the file, non-zero exit if any
+$ driftwm-desktop config-init            # refuses to touch an existing file; --force overrides
+$ driftwm-desktop config-check           # every problem in the file, non-zero exit if any
 $ driftwm-desktop config-path            # where it is looking
 ```
 
 The file is watched: save it and the running desktop reloads its menus, grid and preset.
+Every key, condition, built-in action id and `%-code` is in **[docs/menus.md](docs/menus.md)**.
 
 A short tour of the settings:
 
@@ -214,7 +215,7 @@ action = "new_folder"
 [[desktop_menu]]
 label = { en = "Zoom to fit", pl = "Dopasuj zoom" }
 exec  = "driftwm msg action zoom-to-fit"   # any command string; %-codes expand first
-when  = "not has_item"                      # rows can be conditional
+when  = "desktop"                           # always | file | dir | desktop | clip | selected | never
 enabled = "clip"                            # greyed out unless the clipboard answers
 ```
 
@@ -314,7 +315,7 @@ $ driftwm-desktop doctor
 | A dialog will not close, or its buttons do nothing | that window is furniture: the rule matches dialogs too. Narrow it by title (see above) |
 | A menu opens in the middle of the screen instead of at the pointer | there is no compositor socket, so nothing could place it |
 | A menu opens and shows nothing | its popup was anchored to a window the compositor will not focus, so the grab was refused and the menu closed itself instantly. Menus hang from their own 1×1 anchor for exactly this reason; a rule that makes `driftwm.desktop.menu` unfocusable brings it back |
-| Paste does nothing | Wayland shows a clipboard's contents only to the client holding the keyboard. The journal says which formats were visible; a menu the compositor has focused can read them, a terminal cannot |
+| Paste does nothing | A copy made *here* always pastes: the desktop remembers what it offered and hands that back while GTK says it still owns the selection. A copy made in another client is the hard case — Wayland shows a clipboard's bytes only to the client holding the keyboard, so the menu has to be the focused one. The journal names the formats that were visible and whether a read timed out |
 | The desktop is empty but the directory is not | `config-path --json` prints the directory actually in use; `user-dirs.dirs` is read with `$HOME/…` and `~/…` both understood |
 
 Logs go to the journal (or `--log-file`). `RUST_LOG=driftwm_desktop=debug` turns on the
@@ -327,8 +328,11 @@ detail, including every menu row clicked and every dialog answer.
 ```console
 $ nix-shell -p pkg-config gtk4 librsvg rustc cargo gcc   --run 'cargo test --all-targets'
 $ nix-shell -p rustc cargo clippy pkg-config gtk4 librsvg gcc --run 'cargo clippy --all-targets -- -D warnings'
-$ nix-shell -p rustfmt --run 'rustfmt --edition 2021 $(find src tests -name "*.rs")'
+$ nix-shell -p rustfmt --run 'rustfmt --edition 2021 $(find src tests examples -name "*.rs")'
 ```
+
+`rustfmt` rather than `cargo fmt`: the format tool ships as its own package here, and
+`cargo fmt` fails with `no such command` in a shell that has a perfectly good compiler.
 
 Unit tests hold the parts that need nothing: the grid's slot arithmetic, the position store's
 round-trip and legacy eviction, the config validator, the paste planner, refusal
@@ -347,7 +351,8 @@ way to see what the compositor really did with a placement.
 ./debug.sh up        # weston + driftwm; RENDERER=gl for a GL-backed headless output
 ./debug.sh app       # the desktop against debug/desktop, private session bus by default
 ./debug.sh msg …     # straight to the compositor's IPC
-./debug.sh shot NAME # debug/shots/NAME.png
+./debug.sh shot NAME # the whole canvas, to debug/shots/NAME.png
+./debug.sh shotw ID  # one window's own surface, at its real size and orientation
 ./debug.sh dialogs   # press every dialog's buttons; assert each answers and closes
 ./debug.sh apps      # what gio sees: applications, MIME database, one file's type
 ./debug.sh down
@@ -366,6 +371,8 @@ MIME database, no `mimeinfo.cache` — and they look identical from the screen.
 - [DriftWM](https://github.com/malbiruk/driftwm) — the compositor
 - [DriftWM IPC](https://github.com/malbiruk/driftwm/blob/master/docs/ipc.md) — the protocol this speaks
 - [docs/ipc.md](docs/ipc.md) — this desktop's own bus interface and CLI contract
+- [docs/menus.md](docs/menus.md) — the menu file: every key, condition, built-in id and `%-code`
+- [docs/debugging.md](docs/debugging.md) — the nested stack, the probes, and what a sandbox cannot show you
 - [docs/gui-framework.md](docs/gui-framework.md) — the GTK 4 spike, with the measurements
 - [PLAN.md](PLAN.md) — the rewrite plan this implements, decisions included
 

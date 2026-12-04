@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # debug.sh — develop driftwm-desktop against a real compositor with no monitor attached.
 #
-# Stack:  weston (headless, pixman)  ←  driftwm (nested winit backend)  ←  driftwm-desktop
+# Stack:  weston (headless)  ←  driftwm (nested winit backend)  ←  driftwm-desktop
 # Screenshots come from weston, so they capture whatever driftwm painted — including the
 # canvas, the icons and the widget rule effects.
 #
 #   ./debug.sh up          start weston + driftwm; write debug/run/env
 #   ./debug.sh app         start driftwm-desktop inside the stack (fixture dir debug/desktop)
-#   ./debug.sh shot NAME   capture debug/shots/NAME.png
+#   ./debug.sh shot NAME   capture the whole canvas to debug/shots/NAME.png
+#   ./debug.sh shotw ID    one window's own surface (driftwm writes to CWD; moved here)
 #   ./debug.sh state       `driftwm msg state --json` from the debug instance
 #   ./debug.sh msg ARGS    any `driftwm msg` command against the debug instance
 #   ./debug.sh menu        ask the running instance to open the desktop context menu
+#   ./debug.sh dialogs     drive the dialogs' buttons; check each answers and closes
+#   ./debug.sh apps        print what GIO sees, per MIME type
 #   ./debug.sh shell       interactive shell with the stack's environment loaded
 #   ./debug.sh smoke       up + app + settle + state + shot, then down (KEEP=1 to leave up)
 #   ./debug.sh down        tear down      clean  remove the whole sandbox
@@ -172,7 +175,9 @@ cmd_up() {
   rm -f "$RUN"/wayland-* "$RUN/$SOCKET_NAME" 2>/dev/null || true
   start_bus || true
 
-  log "weston: headless/pixman ${WIDTH}x${HEIGHT} socket=$SOCKET_NAME"
+  # Say which renderer is actually going to be used: a log line that claims pixman while
+  # the command line says gl is the kind of lie that wastes an afternoon on a capture bug.
+  log "weston: headless/$RENDERER ${WIDTH}x${HEIGHT} socket=$SOCKET_NAME"
   XDG_RUNTIME_DIR="$RUN" "${WESTON}weston" \
       --debug --backend=headless --renderer="$RENDERER" \
       --width="$WIDTH" --height="$HEIGHT" --socket="$SOCKET_NAME" --idle-time=0 \
@@ -260,6 +265,18 @@ cmd_shot() { # screenshots are taken from weston, not driftwm
   log "wrote $out ($(wc -c < "$out") bytes)"
 }
 
+cmd_shot_window() { # `msg screenshot window` captures a window's own surface, chrome and all.
+  # driftwm writes it to the current directory, so the capture is moved into debug/shots/.
+  [ -n "$1" ] || die "usage: ./debug.sh shotw <window-id>"
+  load_env; need_dirs
+  local out
+  # `--json` pretty-prints, so the path is on its own line with spaces around the colon.
+  out=$("$DRIFTWM" msg --json screenshot window --id "$1" | sed -n 's/.*"path"[[:space:]]*:[[:space:]]*"\(.*\)".*/\1/p' | head -1)
+  [ -n "$out" ] && [ -f "$out" ] || die "no window $1 (see ./debug.sh state)"
+  mv "$out" "$SHOTS/window-$1.png"
+  log "wrote $SHOTS/window-$1.png"
+}
+
 cmd_state() { load_env; "$DRIFTWM" msg --json state; }
 cmd_msg()   { load_env; "$DRIFTWM" msg "$@"; }
 
@@ -313,6 +330,7 @@ usage() {
   up          start weston (headless/pixman) + driftwm, write debug/run/env
   app         start driftwm-desktop in that stack (fixture desktop: debug/desktop)
   shot NAME   capture debug/shots/NAME.png        state  dump `msg state --json`
+  shotw ID    one window's own surface -> debug/shots/ (driftwm writes to CWD otherwise)
   dialogs     drive every dialog's buttons and check they answer and close
   apps        print what gio sees: applications, MIME database, one file's type
   msg ARGS    any `driftwm msg` command           menu   open the desktop context menu
@@ -331,6 +349,7 @@ case "${1:-help}" in
   up)     cmd_up ;;
   app)    cmd_app ;;
   shot)   cmd_shot "${2:-}" ;;
+  shotw)  cmd_shot_window "${2:-}" ;;
   dialogs) cmd_dialogs ;;
   apps)   cmd_apps ;;
   state)  cmd_state ;;
