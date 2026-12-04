@@ -36,6 +36,10 @@ pub enum Command {
     Rearrange,
     /// Forget every remembered position.
     ResetGrid,
+    /// Lay the icons out in one of the four orders `model::sort` knows.
+    Sort {
+        order: String,
+    },
     /// Forget one item's remembered position.
     Restore {
         name: String,
@@ -129,6 +133,7 @@ impl Command {
             Command::Refresh => "refresh".into(),
             Command::Rearrange => "rearrange".into(),
             Command::ResetGrid => "reset-grid".into(),
+            Command::Sort { order } => format!("sort {order}"),
             Command::Restore { name } => format!("restore {name}"),
             Command::Menu { root, name, .. } => match (root, name) {
                 (MenuRoot::Desktop, _) => "menu".into(),
@@ -180,6 +185,9 @@ mod tests {
             Command::Refresh,
             Command::Rearrange,
             Command::ResetGrid,
+            Command::Sort {
+                order: "size".into(),
+            },
             Command::Restore {
                 name: "a.txt".into(),
             },

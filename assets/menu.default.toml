@@ -78,6 +78,15 @@ action = "rearrange_icons"
 action = "sort_by_name"
 
 [[desktop_menu]]
+action = "sort_by_type"
+
+[[desktop_menu]]
+action = "sort_by_size"
+
+[[desktop_menu]]
+action = "sort_by_date"
+
+[[desktop_menu]]
 action = "reset_grid"
 
 [[desktop_menu]]

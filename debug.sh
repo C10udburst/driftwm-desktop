@@ -230,6 +230,21 @@ cmd_app() {
   log "desktop pid $(cat "$RUN/desktop.pid"); log: $LOGS/desktop.log"
 }
 
+cmd_dialogs() { # GTK4 only activates a button through its click gesture, so the probe emits
+  # `clicked` itself; everything past that point is the program's own handler.
+  load_env
+  cargo build --example dialog_probe --quiet || return 1
+  ./target/debug/examples/dialog_probe
+}
+
+cmd_apps() { # an empty "Open With" is usually a fact about the session, not the app
+  load_env
+  cargo build --example apps_probe --quiet || return 1
+  local f
+  f=$(ls -1 "$RUN"/desktop/* 2>/dev/null | head -1)
+  ./target/debug/examples/apps_probe ${f:-/dev/null}
+}
+
 cmd_shot() { # screenshots are taken from weston, not driftwm
   load_env
   local name="${1:-shot-$(date +%H%M%S)}"
@@ -298,6 +313,8 @@ usage() {
   up          start weston (headless/pixman) + driftwm, write debug/run/env
   app         start driftwm-desktop in that stack (fixture desktop: debug/desktop)
   shot NAME   capture debug/shots/NAME.png        state  dump `msg state --json`
+  dialogs     drive every dialog's buttons and check they answer and close
+  apps        print what gio sees: applications, MIME database, one file's type
   msg ARGS    any `driftwm msg` command           menu   open the desktop context menu
   shell       shell with the stack's env loaded
   smoke       up + app + settle + state + shot, then down (KEEP=1 leaves it up)
@@ -314,6 +331,8 @@ case "${1:-help}" in
   up)     cmd_up ;;
   app)    cmd_app ;;
   shot)   cmd_shot "${2:-}" ;;
+  dialogs) cmd_dialogs ;;
+  apps)   cmd_apps ;;
   state)  cmd_state ;;
   msg)    shift; cmd_msg "$@" ;;
   menu)   cmd_menu ;;

@@ -666,6 +666,21 @@ impl Core {
                 self.rescan();
             }
             Command::Rearrange => self.rearrange(),
+            Command::Sort { order } => {
+                match crate::model::sort::SortOrder::parse(order.as_str()) {
+                    Some(mode) => self.arrange(mode),
+                    // Say what was wrong and what would have worked; a bare "invalid argument"
+                    // makes the person guess at a verb they typed exactly as documented.
+                    None => {
+                        let ok = crate::model::sort::SortOrder::ALL
+                            .iter()
+                            .map(|o| o.key())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.error(&format!("no such sort order {order:?}; try one of: {ok}"));
+                    }
+                }
+            }
             Command::ResetGrid => {
                 for name in self.items.keys() {
                     self.positions.forget(name);
@@ -883,16 +898,25 @@ impl Core {
 
     /// Lay every item on the grid from the camera centre out, in the order the desktop
     /// lists them. Only the positions change; nothing here reorders a window (§5.3).
-    fn rearrange(&mut self) {
-        let mut names: Vec<&String> = self.items.keys().collect();
-        names.sort_by(|a, b| {
-            let ia = &self.items[*a];
-            let ib = &self.items[*b];
-            (ia.kind == crate::model::item::ItemKind::Directory)
-                .cmp(&(ib.kind == crate::model::item::ItemKind::Directory))
-        });
-        // The grid is camera-anchored, so a rearrange follows the view rather than resetting
-        // it: the top-left slot stays where the first icon already is.
+    /// Pack every icon into the grid, in `mode`'s order.
+    ///
+    /// The grid is camera-anchored, so a rearrange follows the view rather than resetting it:
+    /// the top-left slot stays wherever the top-left icon already is, and a desktop arranged
+    /// from the far corner stays in the far corner.
+    fn arrange(&mut self, mode: crate::model::sort::SortOrder) {
+        // The order comes from `model::sort`, which is pure and tested. What it replaces is a
+        // comparison of "is a directory" over `HashMap` keys: five of six items compared equal,
+        // so the layout kept hash order and changed between runs of the same program on the
+        // same files. A row labelled "Sort by Name" must not be a dice roll.
+        let rows: Vec<crate::model::sort::Sortable> = self
+            .items
+            .values()
+            .map(|i| {
+                let size = std::fs::metadata(&i.path).map(|m| m.len()).unwrap_or(0);
+                crate::model::sort::Sortable::of(i, size)
+            })
+            .collect();
+        let names = crate::model::sort::order(&rows, mode);
         let first = self
             .windows
             .iter()
@@ -906,12 +930,21 @@ impl Core {
                 first.0 + col * self.grid.spacing[0],
                 first.1 - row * self.grid.spacing[1],
             );
-            self.positions.set_position(name.as_str(), point);
+            self.positions.set_position(name, point);
         }
         // Every remembered cell is about to be replaced, and no window is mid-anything.
         self.placements = crate::model::placement::Placements::default();
+        tracing::info!(
+            order = mode.key(),
+            items = names.len(),
+            "arranged the desktop"
+        );
         self.save_positions();
         self.place_all();
+    }
+
+    fn rearrange(&mut self) {
+        self.arrange(crate::model::sort::SortOrder::Name);
     }
 
     // ------------------------------------------------------------------ clipboard
@@ -1418,7 +1451,14 @@ impl Core {
             }
             Builtin::Paste => self.paste(),
             Builtin::Refresh => self.rescan(),
-            Builtin::RearrangeIcons | Builtin::SortByName => self.rearrange(),
+            // "Rearrange" tidies into the default order; each `Sort by …` row picks its own.
+            // They used to be one arm, which is how "Sort by Name" ended up answering whatever
+            // hash order the items happened to be in.
+            Builtin::RearrangeIcons => self.rearrange(),
+            Builtin::SortByName => self.arrange(crate::model::sort::SortOrder::Name),
+            Builtin::SortByType => self.arrange(crate::model::sort::SortOrder::Type),
+            Builtin::SortBySize => self.arrange(crate::model::sort::SortOrder::Size),
+            Builtin::SortByDate => self.arrange(crate::model::sort::SortOrder::Date),
             Builtin::ResetGrid => self.on_command(Command::ResetGrid),
             Builtin::RestorePositions => {
                 self.scratch.clear();

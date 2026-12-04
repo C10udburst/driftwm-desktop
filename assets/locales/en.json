@@ -96,5 +96,8 @@
   "rename_prompt": "New name:",
   "shown": "Shown",
   "yes": "Yes",
-  "back": "Back"
+  "back": "Back",
+  "sort_by_type": "Sort by Type",
+  "sort_by_size": "Sort by Size",
+  "sort_by_date": "Sort by Date"
 }

@@ -61,6 +61,11 @@ pub enum Action {
     Rearrange,
     /// Forget every remembered position, then rearrange.
     ResetGrid,
+    /// Lay the icons out in a given order: `name`, `type`, `size` or `date`.
+    Sort {
+        /// One of `name`, `type`, `size`, `date`.
+        order: String,
+    },
     /// Forget where one icon was put.
     Restore { name: String },
     /// Open a menu, on the desktop or on an item.
@@ -378,6 +383,10 @@ pub fn to_command(action: &Action) -> Result<Command> {
         Action::Refresh => Command::Refresh,
         Action::Rearrange => Command::Rearrange,
         Action::ResetGrid => Command::ResetGrid,
+        Action::Sort { order } => Command::Sort {
+            order: order.clone(),
+        },
+
         Action::Restore { name } => Command::Restore { name: name.clone() },
         Action::Menu { submenu, icon, at } => Command::Menu {
             root: match (submenu, icon) {

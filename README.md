@@ -233,7 +233,7 @@ $ driftwm-desktop --help
 | --- | --- |
 | `toggle`, `show`, `hide` | icon visibility |
 | `refresh` | re-read the desktop directory now |
-| `rearrange`, `reset-grid`, `restore NAME` | layout, and forgetting one placement |
+| `rearrange`, `sort name\|type\|size\|date`, `reset-grid`, `restore NAME` | layout, and forgetting one placement |
 | `menu [SUBMENU]`, `menu --icon NAME`, `menu --at X Y` | open a menu; `menu apps` opens one submenu as the whole menu |
 | `open-with NAME` | the chooser for which application should open this file |
 | `select-all`, `deselect`, `select-rect X0 Y0 X1 Y1` | selection, for the compositor to drive |

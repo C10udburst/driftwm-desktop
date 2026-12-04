@@ -9,6 +9,7 @@ pub mod mime;
 pub mod placement;
 pub mod position;
 pub mod size;
+pub mod sort;
 pub mod store;
 
 pub use grid::Grid;

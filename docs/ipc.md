@@ -78,6 +78,7 @@ running desktop or a bus.
 | `refresh` | `{"command":"refresh"}` |
 | `rearrange` | `{"command":"rearrange"}` |
 | `reset-grid` | `{"command":"reset-grid"}` |
+| `sort ORDER` | `{"command":"sort","args":{"order":"size"}}` — `name`, `type`, `size`, `date`. Folders first in every order, the name breaking ties, so one input always gives one layout |
 | `restore NAME` | `{"command":"restore","args":{"name":"notes.txt"}}` |
 | `menu` | `{"command":"menu","args":{"root":"desktop"}}` |
 | `menu --icon X` | `{"command":"menu","args":{"root":"icon","name":"notes.txt"}}` |
