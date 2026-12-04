@@ -399,15 +399,14 @@ fn page_stack(
                 Row::Item {
                     label,
                     icon,
-                    enabled,
                     checked,
                     action,
+                    ..
                 } => list.append(&item_row(
                     close,
                     &rendered.actions,
                     label,
                     icon.as_deref(),
-                    *enabled,
                     *checked,
                     action,
                 )),
@@ -462,7 +461,6 @@ fn item_row(
     group: &gtk4::gio::SimpleActionGroup,
     label: &str,
     icon: Option<&str>,
-    enabled: bool,
     checked: bool,
     action: &str,
 ) -> gtk4::Button {
@@ -480,7 +478,6 @@ fn item_row(
     row.append(&row_label(&text));
     let btn = gtk4::Button::builder().child(&row).has_frame(false).build();
     btn.set_halign(gtk4::Align::Fill);
-    btn.set_sensitive(enabled);
     let close = Rc::clone(close);
     let group = group.clone();
     let action = action.to_string();
@@ -491,10 +488,11 @@ fn item_row(
         // uncloseable, which is precisely what the user reported. Letting go of the menu first
         // hands the seat to whatever the row opens.
         close();
-        // The row's name carries the group (`desk.a12`); the group the widget holds is that
-        // same group, so the bare name is what activates.
-        let bare = action.split_once('.').map(|(_, n)| n).unwrap_or(&action);
-        group.activate_action(bare, None);
+        // The row's name carries its scope (`desk.a12`) and, for a radio row, its detail
+        // (`desk.radio::2`). Splitting those is not a nicety: looking up `radio::2` finds no
+        // action, and every icon-size row in the menu was silently dead until this was a
+        // surface that draws its own rows instead of a `MenuButton` doing the parsing.
+        crate::menu::render::activate(&group, &action);
     });
     btn
 }
@@ -570,7 +568,6 @@ mod naming {
         Row::Item {
             label: label.into(),
             icon: None,
-            enabled: true,
             checked: false,
             action: format!("desk.{label}"),
         }
@@ -686,7 +683,6 @@ mod tests {
             Row::Item {
                 label: "Open".into(),
                 icon: None,
-                enabled: true,
                 checked: false,
                 action: "desk.a0".into(),
             },
@@ -697,7 +693,6 @@ mod tests {
                     Row::Item {
                         label: "Files".into(),
                         icon: None,
-                        enabled: true,
                         checked: false,
                         action: "desk.a1".into(),
                     },

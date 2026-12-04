@@ -1025,9 +1025,54 @@ impl Core {
             );
             return;
         }
-        let weak = core_weak();
-        clip::read(&clipboard, move |content| {
-            with_core(&weak, move |core| core.on_clip(content));
+        self.read_with_focus(clipboard);
+    }
+
+    /// Read somebody else's selection from a window that can hold the keyboard.
+    ///
+    /// Wayland shows a selection's bytes to the focused client, and this desktop's windows are
+    /// icons — furniture the compositor was told not to focus. So pasting another application's
+    /// copy needs a seat, and the only seat a Wayland client can be offered is a window: this
+    /// one is 1×1, exists for the length of one read, and is gone when the answer arrives.
+    ///
+    /// Nothing here polls or sleeps. `is-active` is the compositor saying we hold the keyboard,
+    /// and that is what the read waits for; the one-shot timer is the same call in case we are
+    /// never given it, so a compositor that declines focus produces a readable warning rather
+    /// than a Paste that waits forever. Both paths run the read at most once.
+    fn read_with_focus(&mut self, clipboard: gtk4::gdk::Clipboard) {
+        let window = menus::anchor_window();
+        let started = Rc::new(Cell::new(false));
+        let start = {
+            let started = Rc::clone(&started);
+            let window = window.clone();
+            let clipboard = clipboard.clone();
+            Rc::new(move || {
+                if started.replace(true) {
+                    return;
+                }
+                let window = window.clone();
+                let weak = core_weak();
+                clip::read(&clipboard, move |content| {
+                    // Out with the seat, whether the answer was a file list or nothing at all:
+                    // a 1×1 window that outlives its read is an icon nobody placed.
+                    window.destroy();
+                    with_core(&weak, move |core| core.on_clip(content));
+                });
+            })
+        };
+        {
+            let start = Rc::clone(&start);
+            window.connect_is_active_notify(move |w| {
+                if w.is_active() {
+                    start();
+                }
+            });
+        }
+        tracing::debug!("borrowing a 1×1 window to hold the keyboard for this read");
+        menus::present_anchor(&window);
+        let eventually = Rc::clone(&start);
+        gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(1200), move || {
+            eventually()
         });
     }
 
@@ -1200,7 +1245,7 @@ impl Core {
         self.show_menu(entries, Root::Desktop, None, screen);
     }
 
-    /// The rows of a menu, with every `when`, `enabled` and dynamic source evaluated
+    /// The rows of a menu, with every `when` and dynamic source evaluated
     /// against the item the menu was opened on. Both open paths need this, and the borrow
     /// of `self` has to be over before either of them can show anything.
     fn menu_rows(
@@ -1752,15 +1797,25 @@ impl Core {
                     }
                 }
             }
-            Builtin::About => dialogs::info(
-                &self.i18n.tr("about", &[]),
-                &format!(
-                    "driftwm-desktop {}\n{}",
-                    env!("CARGO_PKG_VERSION"),
-                    self.i18n.tr("about_body", &[])
-                ),
-                &self.i18n,
-            ),
+            Builtin::About => {
+                // The catalogue spells the body out with placeholders, because "which desktop
+                // directory, how many icons, where is the state file" is what anyone actually
+                // wants to know and no translation can guess it. Passing no arguments is what
+                // put literal `{desktop}` text on the screen.
+                let desktop = self.paths.desktop_dir.display().to_string();
+                let state = self.paths.state.display().to_string();
+                let icons = self.items.len().to_string();
+                let body = self.i18n.tr(
+                    "about_body",
+                    &[
+                        ("version", env!("CARGO_PKG_VERSION")),
+                        ("desktop", &desktop),
+                        ("icons", &icons),
+                        ("state", &state),
+                    ],
+                );
+                dialogs::info(&self.i18n.tr("about", &[]), &body, &self.i18n)
+            }
             Builtin::Quit => self.quit(),
         }
     }
@@ -2009,6 +2064,9 @@ fn apply_look(cfg: &ConfigFile) {
         prefer_dark: cfg.desktop.prefer_dark,
     });
     ui::theme::apply(&look);
+    // The plate behind the icons is a colour question the person answers, not a theme one:
+    // `0.0` paints nothing, and anything above is the text colour at that alpha.
+    ui::icon_window::set_icon_backing(cfg.desktop.icon_backing);
 }
 
 /// Start the desktop and run until the bus, a menu or the compositor asks us to stop.

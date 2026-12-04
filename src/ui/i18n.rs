@@ -368,6 +368,58 @@ mod tests {
         found
     }
 
+    #[test]
+    fn no_template_asks_for_a_value_the_code_cannot_supply() {
+        // The About dialog shipped literal `{desktop}` text on screen because the call passed
+        // no arguments to a template that names four of them. A catalogue and its call sites
+        // are both text, so the cheap check is the honest one: every substitution a built-in
+        // template mentions has to appear as a substitution somewhere in this crate.
+        let mut source = String::new();
+        for file in source_files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")) {
+            if let Ok(text) = std::fs::read_to_string(&file) {
+                source.push_str(&text);
+            }
+        }
+        for (lang, body) in crate::config::default::LOCALES.iter() {
+            let map: BTreeMap<String, Value> =
+                serde_json::from_str(body).expect("a built-in catalogue is valid JSON");
+            for (key, value) in map {
+                let Some(text) = value.as_str() else { continue };
+                for name in substitutions(text) {
+                    assert!(
+                        source.contains(&format!(r#"("{name}""#)),
+                        "{lang}:{key} substitutes {{{name}}}, which nothing ever passes"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The `{name}` fields of a template, in order of appearance, deduplicated.
+    fn substitutions(text: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] != '{' {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '}' && j > i + 1 {
+                let name: String = chars[i + 1..j].iter().collect();
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+            i = j.max(i + 1);
+        }
+        out
+    }
+
     fn source_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         let mut out = Vec::new();
         if let Ok(entries) = std::fs::read_dir(dir) {

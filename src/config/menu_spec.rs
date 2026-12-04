@@ -1,4 +1,4 @@
-//! The menu part of the config file: entries, the `when`/`enabled` grammar, the
+//! The menu part of the config file: entries, the `when` grammar, the
 //! `exec`/`argv` command forms, and the strict-but-local validation.
 //!
 //! Validation never aborts startup: an unknown action id, a submenu cycle, a submenu
@@ -41,8 +41,9 @@ impl Label {
     }
 }
 
-/// Visibility / sensitivity conditions. `enabled = "clip"` means "greyed out unless the
-/// clipboard offers something pasteable"; `when` hides the row outright.
+/// The conditions a row's `when` is tested against. A condition that does not hold means the
+/// row is not drawn at all — there is no insensitive-row state in this desktop, and `when =
+/// "clip"` is how "Paste, when there is something to paste" is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Condition {
@@ -96,11 +97,14 @@ pub struct Entry {
     pub label: Option<Label>,
     /// freedesktop icon name (or an absolute path, resolved by `IconTheme`).
     pub icon: Option<String>,
+    /// The one condition a row answers to: false and the row is *not drawn*.
+    ///
+    /// There is no insensitive-row state in this desktop, and there used to be a key for it.
+    /// A row that cannot be used should not be in the way: "Paste" sitting there greyed out
+    /// over an empty clipboard is a line the person reads and dismisses on every open, and
+    /// `when = "clip"` says the same thing by not being there.
     #[serde(rename = "when")]
     pub when: Option<String>,
-    /// A bare `false` is the shorthand for `enabled = "never"`.
-    #[serde(default, deserialize_with = "opt_string_or_false")]
-    pub enabled: Option<String>,
     /// Run through `sh -c`, detached and unawaited (§9.4).
     pub exec: Option<String>,
     /// Shell-free form.
@@ -112,25 +116,6 @@ pub struct Entry {
     /// A dynamic submenu name or a `[menus.<name>]` key.
     pub menu: Option<String>,
     pub separator: bool,
-}
-
-/// `enabled` accepts `false`, `"never"`, or a condition name.
-fn opt_string_or_false<'de, D>(d: D) -> std::result::Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Repr {
-        Flag(bool),
-        Text(String),
-    }
-    Ok(match Option::<Repr>::deserialize(d)? {
-        None => None,
-        Some(Repr::Flag(true)) => None,
-        Some(Repr::Flag(false)) => Some("never".into()),
-        Some(Repr::Text(s)) => Some(s),
-    })
 }
 
 impl Entry {
@@ -354,10 +339,7 @@ impl ConfigFile {
                 });
             }
         }
-        for (key, raw) in [
-            ("when", e.when.as_deref()),
-            ("enabled", e.enabled.as_deref()),
-        ] {
+        for (key, raw) in [("when", e.when.as_deref())] {
             if let Some(v) = raw {
                 if Condition::parse(v).is_none() {
                     errs.push(ValidationError {
@@ -567,25 +549,21 @@ cwd = "%dir"
     }
 
     #[test]
-    fn enabled_accepts_false_and_condition_names() {
+    fn when_takes_the_condition_words_and_nothing_else() {
         let cfg = parse(
             r#"
 [[desktop_menu]]
 action = "paste"
-enabled = false
+when = "clip"
 [[desktop_menu]]
 action = "paste"
-enabled = "clip"
-[[desktop_menu]]
-action = "paste"
-enabled = "whenever"
+when = "whenever"
 "#,
         );
-        assert_eq!(cfg.desktop_menu[0].enabled.as_deref(), Some("never"));
-        assert_eq!(cfg.desktop_menu[1].enabled.as_deref(), Some("clip"));
+        assert_eq!(cfg.desktop_menu[0].when.as_deref(), Some("clip"));
         let errs = cfg.validate();
         assert_eq!(errs.len(), 1, "{errs:?}");
-        assert_eq!(errs[0].path, "desktop_menu[2]");
+        assert_eq!(errs[0].path, "desktop_menu[1]");
     }
 
     #[test]

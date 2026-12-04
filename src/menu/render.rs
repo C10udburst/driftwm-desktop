@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gtk4::gio::prelude::*;
+use gtk4::glib::variant::ToVariant;
 
 use crate::menu::{MenuEntry, MenuKind};
 
@@ -18,6 +19,23 @@ pub const GROUP: &str = "desk";
 /// The single stateful action the size radio rows share: the item whose target equals
 /// the action's state is the one GTK marks.
 pub const RADIO_ACTION: &str = "radio";
+
+/// Activate the action a row names, splitting what GTK would have split for us.
+///
+/// A row's action is `desk.radio::2`: a scope, a name, and — after `::` — the *detail*, which
+/// is how a radio group says which of its rows was picked. A `Gio.Menu` handed to a
+/// `MenuButton` parses that detail into the action's parameter. A surface that draws its own
+/// rows does not get that for free, and passing the whole string to `activate_action` looks up
+/// an action called `radio::2`, finds none, and does the most misleading thing available:
+/// nothing at all, silently. Every icon-size row in the menu was dead this way while the same
+/// rows worked from the command line.
+pub fn activate<G: gtk4::glib::object::IsA<gtk4::gio::ActionGroup>>(actions: &G, scoped: &str) {
+    let bare = scoped.split_once('.').map(|(_, n)| n).unwrap_or(scoped);
+    match bare.split_once("::") {
+        Some((name, detail)) => actions.activate_action(name, Some(&detail.to_variant())),
+        None => actions.activate_action(bare, None),
+    }
+}
 
 /// One row of a surface that draws the menu itself. `render` produces this alongside the
 /// `gio::Menu`: GLib keeps section contents behind a link it refuses to hand back
@@ -31,7 +49,6 @@ pub enum Row {
     Item {
         label: String,
         icon: Option<String>,
-        enabled: bool,
         checked: bool,
         /// What to activate, in `desk.a12` form.
         action: String,
@@ -270,7 +287,6 @@ where
                 } else {
                     let action_id = format!("a{index}");
                     let act = gtk4::gio::SimpleAction::new(&action_id, None);
-                    act.set_enabled(entry.enabled);
                     let flat2 = Rc::clone(flat);
                     let on_invoke = Rc::clone(on_invoke);
                     act.connect_activate(move |_, _| {
@@ -293,7 +309,6 @@ where
                 rows.push(Row::Item {
                     label: entry.label.clone(),
                     icon: entry.icon.clone(),
-                    enabled: entry.enabled,
                     checked: entry.checked.unwrap_or(false),
                     action: format!("{GROUP}.{action_name}"),
                 });
@@ -318,7 +333,7 @@ mod tests {
     use super::*;
     use crate::menu::{exec::CommandSpec, ActionKind};
 
-    fn leaf(label: &str, enabled: bool) -> MenuEntry {
+    fn leaf(label: &str) -> MenuEntry {
         MenuEntry {
             path: "test".into(),
             label: label.into(),
@@ -327,7 +342,6 @@ mod tests {
                 exec: Some("true".into()),
                 ..Default::default()
             })),
-            enabled,
             checked: None,
         }
     }
@@ -338,7 +352,6 @@ mod tests {
             label: String::new(),
             icon: None,
             kind: MenuKind::Separator,
-            enabled: true,
             checked: None,
         }
     }
@@ -350,13 +363,12 @@ mod tests {
     #[test]
     fn clicking_a_row_reaches_the_entry_it_was_built_from() {
         let tree = vec![
-            leaf("one", true),
+            leaf("one"),
             MenuEntry {
                 path: "test".into(),
                 label: "sizes".into(),
                 icon: None,
-                kind: MenuKind::Submenu(vec![leaf("small", true), leaf("large", true)]),
-                enabled: true,
+                kind: MenuKind::Submenu(vec![leaf("small"), leaf("large")]),
                 checked: None,
             },
         ];
@@ -398,7 +410,7 @@ mod tests {
 
     #[test]
     fn leaves_become_items_and_separators_become_section_seams() {
-        let entries = vec![leaf("One", true), separator(), leaf("Two", false)];
+        let entries = vec![leaf("One"), separator(), leaf("Two")];
         let rendered = render(&entries, |_| {});
         assert_eq!(rendered.len(), 2, "both leaves kept their entries");
         let model = rendered.menu.upcast_ref::<gtk4::gio::MenuModel>();
@@ -427,7 +439,7 @@ mod tests {
 
     #[test]
     fn activating_an_action_hands_back_the_entry_that_owned_it() {
-        let entries = vec![leaf("One", true), leaf("Two", true)];
+        let entries = vec![leaf("One"), leaf("Two")];
         let hit = Rc::new(RefCell::new(Vec::<String>::new()));
         let sink = Rc::clone(&hit);
         let rendered = render(&entries, move |e| sink.borrow_mut().push(e.label.clone()));
@@ -452,24 +464,45 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_entry_is_registered_but_not_enabled() {
-        let rendered = render(&[leaf("Greyed", false)], |_| {});
-        let name = rendered
+    fn a_radio_row_activates_with_the_detail_it_was_given() {
+        // The surface activates `desk.radio::1`. The shared radio action wants `1` as its
+        // *parameter*, and looking up an action named `radio::2` finds nothing — silently,
+        // which is why every icon-size row in the menu did nothing while the same row worked
+        // from the command line. A test that only inspects the action's state cannot see
+        // this, so this one goes through the same call the click handler makes.
+        let hits: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let mut small = leaf("Small");
+        small.checked = Some(false);
+        let mut large = leaf("Large");
+        large.checked = Some(true);
+        let names = Rc::clone(&hits);
+        let rendered = render(&[small, large], move |e| {
+            names.borrow_mut().push(e.label.clone());
+        });
+        let first = rendered
             .by_action
             .keys()
-            .next()
-            .unwrap()
-            .strip_prefix("desk.")
-            .unwrap();
-        let action = rendered.actions.lookup_action(name).unwrap();
-        assert!(!action.is_enabled(), "greyed out, not hidden (§9.2)");
+            .find(|k| k.ends_with(&format!("{RADIO_ACTION}::0")))
+            .cloned()
+            .expect("the first radio row names its own detail");
+        let second = rendered
+            .by_action
+            .keys()
+            .find(|k| k.ends_with(&format!("{RADIO_ACTION}::1")))
+            .cloned()
+            .expect("the second radio row names its own detail");
+
+        activate(&rendered.actions, &first);
+        assert_eq!(*hits.borrow(), vec!["Small".to_string()], "{first}");
+        activate(&rendered.actions, &second);
+        assert_eq!(hits.borrow()[1], "Large", "{second}");
     }
 
     #[test]
     fn checked_rows_share_one_stateful_action_marked_at_the_checked_index() {
-        let mut a = leaf("Small", true);
+        let mut a = leaf("Small");
         a.checked = Some(false);
-        let mut b = leaf("Large", true);
+        let mut b = leaf("Large");
         b.checked = Some(true);
         let rendered = render(&[a, b], |_| {});
         let action = rendered
@@ -494,9 +527,9 @@ mod tests {
 
     #[test]
     fn activating_a_radio_row_reports_the_row_that_was_clicked() {
-        let mut a = leaf("Small", true);
+        let mut a = leaf("Small");
         a.checked = Some(false);
-        let mut b = leaf("Large", true);
+        let mut b = leaf("Large");
         b.checked = Some(true);
         let hit = Rc::new(RefCell::new(Vec::<String>::new()));
         let sink = Rc::clone(&hit);
@@ -508,13 +541,12 @@ mod tests {
 
     #[test]
     fn submenus_nest_and_headers_become_labelled_sections() {
-        let child = leaf("Child", true);
+        let child = leaf("Child");
         let submenu = MenuEntry {
             path: "sub".into(),
             label: "Parent".into(),
             icon: None,
             kind: MenuKind::Submenu(vec![child]),
-            enabled: true,
             checked: None,
         };
         let header = MenuEntry {
@@ -522,7 +554,6 @@ mod tests {
             label: "Section".into(),
             icon: None,
             kind: MenuKind::Header,
-            enabled: true,
             checked: None,
         };
         let rendered = render(&[header, submenu], |_| {});

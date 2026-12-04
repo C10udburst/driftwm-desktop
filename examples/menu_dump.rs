@@ -180,10 +180,8 @@ fn walk(entries: &[MenuEntry], indent: usize) -> bool {
                 }
             }
             _ => {
+                // No `[insensitive]` marker: a row that cannot apply is not drawn at all.
                 let mut tail = String::new();
-                if !e.enabled {
-                    tail.push_str("   [insensitive]");
-                }
                 if e.checked.unwrap_or(false) {
                     tail.push_str("   [checked]");
                 }

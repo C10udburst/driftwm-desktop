@@ -149,7 +149,6 @@ fn apps(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
             None
         },
         kind: MenuKind::Leaf(ActionKind::LaunchApp { id: r.id }),
-        enabled: true,
         checked: None,
     };
 
@@ -171,7 +170,6 @@ fn apps(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
             label: g.category,
             icon: None,
             kind: MenuKind::Submenu(g.rows.into_iter().map(leaf).collect()),
-            enabled: true,
             checked: None,
         })
         .collect()
@@ -191,7 +189,6 @@ fn open_with(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
         label: r.name,
         icon: r.icon,
         kind: MenuKind::Leaf(ActionKind::OpenWith { id: r.id }),
-        enabled: true,
         checked: None,
     };
 
@@ -270,7 +267,6 @@ fn open_with(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
         label: g.category,
         icon: None,
         kind: MenuKind::Submenu(g.rows.into_iter().map(|r| leaf(r, "open_with")).collect()),
-        enabled: true,
         checked: None,
     }));
     entries
@@ -291,7 +287,6 @@ fn icon_size(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
             label: ctx.i18n.tr(b.label_key(), &[]),
             icon: ctx.spec.menu.show_icons.then(|| b.icon().to_string()),
             kind: MenuKind::Leaf(ActionKind::Builtin(b)),
-            enabled: true,
             checked: Some(size == ctx.current_size),
         })
         .collect()
@@ -313,7 +308,6 @@ fn bookmarks(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
                     .show_icons
                     .then(|| "user-bookmarks".to_string()),
                 kind: MenuKind::Leaf(ActionKind::GoToBookmark { name }),
-                enabled: true,
                 checked: None,
             })
             .collect(),
@@ -353,7 +347,6 @@ fn desktop_subdirs(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
                 .unwrap_or_default(),
             icon: ctx.spec.menu.show_icons.then(|| "folder".to_string()),
             kind: MenuKind::Leaf(ActionKind::OpenPath { path: p }),
-            enabled: true,
             checked: None,
         })
         .collect()
@@ -383,7 +376,6 @@ fn open_in(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
                 .unwrap_or_else(|| p.to_string_lossy().into_owned()),
             icon: ctx.spec.menu.show_icons.then(|| "folder".to_string()),
             kind: MenuKind::Leaf(ActionKind::OpenPath { path: p }),
-            enabled: true,
             checked: None,
         })
         .collect()

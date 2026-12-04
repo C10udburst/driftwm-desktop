@@ -126,7 +126,7 @@ const SELECTED_CLASS: &str = "desktop-icon-selected";
 /// us shipping a colour of our own.
 const CSS: &str = r#"
 window.desktop-icon-window,
-window.desktop-icon-window > *:not(.desktop-icon-hover):not(.desktop-icon-selected) {
+window.desktop-icon-window > *:not(.desktop-icon):not(.desktop-icon-hover):not(.desktop-icon-selected) {
   background: none;
   background-color: transparent;
 }
@@ -141,6 +141,63 @@ window.desktop-icon-window > *:not(.desktop-icon-hover):not(.desktop-icon-select
 .desktop-icon-window.size-lg .desktop-icon-label { font-size: 115%; }
 .desktop-icon-window.size-xl .desktop-icon-label { font-size: 130%; }
 "#;
+
+/// The stylesheet for one `[desktop] icon_backing` value.
+///
+/// The plate is `alpha(currentColor, a)` rather than a shipped grey, so it is a pale plate on a
+/// light palette and a dark one on a dark palette, in whatever theme the person is running. The
+/// highlights are the same colour lifted above it, because a backing that the pointer highlight
+/// cannot be seen against has eaten the feedback that says "this icon is the one you are on".
+///
+/// `a = 0.0` reproduces what the desktop has always done: nothing behind an icon at all.
+fn backing_css(opacity: f64) -> String {
+    let a = opacity.clamp(0.0, 1.0);
+    let lift = |extra: f64| (a + extra).min(1.0);
+    format!(
+        r#".desktop-icon {{
+  background-color: alpha(currentColor, {a:.3});
+  background-image: none;
+}}
+.desktop-icon:hover,
+.desktop-icon-hover {{ background-color: alpha(currentColor, {h:.3}); }}
+.desktop-icon-selected {{ background-color: alpha(currentColor, {s:.3}); }}
+.desktop-icon-selected:hover {{ background-color: alpha(currentColor, {sh:.3}); }}
+"#,
+        h = lift(0.16),
+        s = lift(0.30),
+        sh = lift(0.36)
+    )
+}
+
+thread_local! {
+    /// One provider, reloaded in place. `install_css` runs once by design, and a setting that
+    /// can be changed while the desktop runs cannot.
+    static BACKING: RefCell<Option<gtk4::CssProvider>> = const { RefCell::new(None) };
+}
+
+/// Paint, or stop painting, the plate behind every icon. Called on start and on every config
+/// reload, so editing the number and saving is enough to see it.
+pub fn set_icon_backing(opacity: f64) {
+    let Some(display) = gtk4::gdk::Display::default() else {
+        return;
+    };
+    BACKING.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let provider = slot.get_or_insert_with(|| {
+            let provider = gtk4::CssProvider::new();
+            // Same priority as the structural set, added after it: equal-specificity rules
+            // from the later provider win, which is what lets a backing sit under the
+            // highlights without editing them.
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk4::STYLE_PROVIDER_PRIORITY_USER,
+            );
+            provider
+        });
+        provider.load_from_string(&backing_css(opacity));
+    });
+}
 
 /// Install our CSS once per process, at `USER` priority: the structural rules and the two
 /// highlights have to live in one ordered set, or rank alone decides between them and the
@@ -563,6 +620,49 @@ pub fn path_to_uri(path: impl AsRef<std::path::Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backing_of_zero_paints_nothing_and_a_big_one_is_clamped() {
+        // 0.0 is the historic look, so the rule it compiles to must be transparent rather
+        // than merely faint — and out-of-range values must not produce `alpha(…, 14)`.
+        let none = backing_css(0.0);
+        assert!(
+            none.contains("background-color: alpha(currentColor, 0.000)"),
+            "{none}"
+        );
+        let absurd = backing_css(14.0);
+        assert!(absurd.contains("alpha(currentColor, 1.000)"), "{absurd}");
+        assert!(!absurd.contains("14"), "{absurd}");
+        let light = backing_css(-3.0);
+        assert!(light.contains("alpha(currentColor, 0.000)"), "{light}");
+    }
+
+    #[test]
+    fn a_plate_leaves_the_highlights_above_it() {
+        // Selection at 0.20 backing must still be darker than the plate, or the pointer and
+        // the selection disappear into the plate they are supposed to sit on.
+        let css = backing_css(0.2);
+        let plate = css
+            .split_once("background-color: alpha(currentColor, ")
+            .unwrap()
+            .1
+            .split(')')
+            .next()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        let selected = css
+            .split(".desktop-icon-selected { background-color: alpha(currentColor, ")
+            .nth(1)
+            .unwrap()
+            .split(')')
+            .next()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        assert_eq!(plate, 0.2);
+        assert!(selected > plate, "{selected} must sit above {plate}");
+    }
 
     #[test]
     fn a_path_becomes_a_file_uri() {

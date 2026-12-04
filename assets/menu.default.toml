@@ -1,11 +1,11 @@
 # driftwm-desktop — menus and settings.
 #
 # This is the compiled-in default (`assets/menu.default.toml`) and what
-# `driftwm-desktop config init` writes. Nothing about the two menus is hard-coded:
+# `driftwm-desktop config-init` writes. Nothing about the two menus is hard-coded:
 # labels, icons, order and presence all live here, and anything driftwm-related is an
 # arbitrary command string rather than a mapping this app maintains.
 #
-# After editing: `driftwm-desktop config check` (reports every problem and exits
+# After editing: `driftwm-desktop config-check` (reports every problem and exits
 # non-zero), and the file is hot-reloaded while the app runs.
 
 [desktop]
@@ -16,6 +16,8 @@ commit_idle_ms = 200         # a window quiet this long has finished moving
 save_debounce_ms = 300       # at most one state write per quiet stretch
 launch_debounce_ms = 800     # second launch of the same item inside this is suppressed
 show_hidden = false          # dotfiles on the desktop
+icon_backing = 0.0           # 0.0–1.0: a plate behind every icon, in the text's own colour.
+                             # Raise it when a wallpaper swallows a label; 0 paints nothing
 terminal = ""                # last resort for open_terminal_here, after the portal and $TERMINAL
 # Theme. Empty follows the system: the GTK 4/3 settings.ini, then KDE's kdeglobals,
 # then anything installed. Every name here must exist on disk to be used at all.
@@ -57,7 +59,7 @@ separator = true
 
 [[desktop_menu]]
 action = "paste"
-enabled = "clip"             # greyed out unless the clipboard has something we can write
+when = "clip"
 
 [[desktop_menu]]
 separator = true
@@ -72,22 +74,9 @@ action = "open_terminal_here"
 separator = true
 
 [[desktop_menu]]
-action = "rearrange_icons"
-
-[[desktop_menu]]
-action = "sort_by_name"
-
-[[desktop_menu]]
-action = "sort_by_type"
-
-[[desktop_menu]]
-action = "sort_by_size"
-
-[[desktop_menu]]
-action = "sort_by_date"
-
-[[desktop_menu]]
-action = "reset_grid"
+label = { en = "Layout", pl = "Układ" }
+icon = "view-grid"
+menu = "layout"              # every way to move the icons about, in one place
 
 [[desktop_menu]]
 separator = true
@@ -101,9 +90,6 @@ separator = true
 
 [[desktop_menu]]
 action = "refresh"
-
-[[desktop_menu]]
-action = "restore_positions"
 
 [[desktop_menu]]
 action = "toggle_hidden"
@@ -133,6 +119,32 @@ action = "about"
 action = "quit"
 
 # ---------------------------------------------------------------- named submenu
+
+# Every way to move the icons about. Flat, these were seven rows in the middle of the menu —
+# six of them a decision about ordering that anyone makes once in a while.
+[[menus.layout]]
+action = "rearrange_icons"
+
+[[menus.layout]]
+action = "sort_by_name"
+
+[[menus.layout]]
+action = "sort_by_type"
+
+[[menus.layout]]
+action = "sort_by_size"
+
+[[menus.layout]]
+action = "sort_by_date"
+
+[[menus.layout]]
+separator = true
+
+[[menus.layout]]
+action = "reset_grid"
+
+[[menus.layout]]
+action = "restore_positions"
 
 [[menus.views]]
 label = { en = "Reset zoom", pl = "Resetuj zoom" }

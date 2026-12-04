@@ -57,7 +57,6 @@ pub struct MenuEntry {
     pub label: String,
     pub icon: Option<String>,
     pub kind: MenuKind,
-    pub enabled: bool,
     /// The check mark for radio rows, `None` for ordinary rows.
     pub checked: Option<bool>,
 }
@@ -68,7 +67,7 @@ impl MenuEntry {
     }
 }
 
-/// The facts a `when` / `enabled` expression is evaluated against.
+/// The facts a row's `when` is evaluated against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Visibility {
     /// The menu was opened on an item (per-icon menu).
@@ -106,7 +105,7 @@ impl Visibility {
     }
 }
 
-/// Evaluate a `when`/`enabled` string; an unparsable value never reaches here
+/// Evaluate a `when` string; an unparsable value never reaches here
 /// (`ConfigFile::validate` drops the entry first), so the fallback is permissive.
 pub fn eval_condition(raw: Option<&str>, v: Visibility, default: bool) -> bool {
     match raw.and_then(Condition::parse) {
@@ -238,7 +237,6 @@ fn build_entry(
     if !eval_condition(e.when.as_deref(), ctx.visibility, true) {
         return None;
     }
-    let enabled = eval_condition(e.enabled.as_deref(), ctx.visibility, true);
     let label = resolve_label(
         e.label.as_ref(),
         ctx.i18n,
@@ -307,7 +305,6 @@ fn build_entry(
         label,
         icon: if ctx.spec.menu.show_icons { icon } else { None },
         kind,
-        enabled,
         checked,
     })
 }
@@ -406,7 +403,6 @@ fn launcher_actions(at: &str, ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
         label: String::new(),
         icon: None,
         kind: MenuKind::Separator,
-        enabled: true,
         checked: None,
     }];
     for a in &launcher.actions {
@@ -428,7 +424,6 @@ fn launcher_actions(at: &str, ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
                 .clone()
                 .or_else(|| Some(item.icon_candidates[0].clone())),
             kind: MenuKind::Leaf(ActionKind::Command(spec)),
-            enabled: true,
             checked: None,
         });
     }
@@ -580,13 +575,13 @@ action = "quit"
     }
 
     #[test]
-    fn when_hides_a_row_and_enabled_greys_it_out() {
+    fn a_row_that_cannot_apply_is_absent_rather_than_insensitive() {
         let i18n = english();
         let cfg = spec(
             r#"
 [[desktop_menu]]
 action = "paste"
-enabled = "clip"
+when = "clip"
 [[desktop_menu]]
 action = "rename"
 when = "file"
@@ -595,12 +590,12 @@ action = "open"
 when = "dir"
 "#,
         );
-        // Desktop scope, nothing on the clipboard.
+        // Desktop scope, nothing on the clipboard: no row at all. A greyed "Paste" is a line
+        // every person reads on the way to the rows they can use, on every open, forever.
         let c = ctx(&cfg, &i18n, Visibility::default());
         let (entries, errs) = build(Root::Desktop, &c);
         assert!(errs.is_empty());
-        assert_eq!(labels(&entries), vec!["Paste"], "{entries:?}");
-        assert!(!entries[0].enabled, "paste is greyed, not hidden");
+        assert!(entries.is_empty(), "{entries:?}");
 
         // Item scope with a clipboard full of URIs.
         let v = Visibility {
@@ -614,7 +609,6 @@ when = "dir"
         // `Rename…` with the ellipsis, as the shipped English catalogue spells it: the row
         // opens a dialog, and PLAN §12 writes it the same way.
         assert_eq!(labels(&entries), vec!["Paste", "Rename…"]);
-        assert!(entries[0].enabled);
     }
 
     #[test]
