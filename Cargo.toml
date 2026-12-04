@@ -32,9 +32,11 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 trash = "5"
-url = "2"
+# Ctrl-C and `kill` are handled as quit-and-save requests: `signal-hook` blocks a dedicated
+# thread on them, and `libc` names the two signals it waits for.
 signal-hook = "0.3"
 libc = "0.2"
+url = "2"
 futures-util = "0.3"
 # The bus thread waits on the socket *and* on the UI thread's events; `StreamExt::select`
 # needs a stream on both sides, and the standard library's channel cannot be polled.

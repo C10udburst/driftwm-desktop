@@ -202,6 +202,13 @@ impl PositionStore {
         self.sizes.get(name).copied().unwrap_or(self.default_size)
     }
 
+    /// The desktop's own default, chosen from the icon-size menu. Per-item overrides that
+    /// happen to equal the new default are dropped: they no longer say anything.
+    pub fn set_default_size(&mut self, size: IconSize) {
+        self.default_size = size;
+        self.sizes.retain(|_, v| *v != size);
+    }
+
     /// Record an override; one equal to the default is dropped rather than stored, so
     /// the file stays small and "no override" stays distinguishable.
     pub fn set_icon_size(&mut self, name: &str, size: IconSize) {

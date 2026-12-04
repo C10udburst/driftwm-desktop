@@ -182,6 +182,10 @@ impl IconWindow {
     pub fn new(item: &DesktopItem, view: &ItemView, on_event: Rc<dyn Fn(WidgetEvent)>) -> Self {
         install_css();
 
+        // The title is the join key between an item and the compositor's `WindowInfo`, and
+        // a rule the person writes to tell icons from menus. It is set once, here, prefixed,
+        // and nothing else in this file touches it: a bare `set_title` somewhere downstream
+        // silently detaches every window from the join and from the widget rule.
         let window = gtk4::Window::builder()
             .title(icon_title(item.title()))
             .decorated(false)

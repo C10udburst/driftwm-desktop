@@ -136,7 +136,7 @@ pub struct BuildContext<'a> {
 /// of the menu survives, which is what "strict and local" means (§9.1).
 pub fn build(root: Root, ctx: &BuildContext<'_>) -> (Vec<MenuEntry>, Vec<ValidationError>) {
     let mut errs = Vec::new();
-    let mut entries = build_level(
+    let entries = build_level(
         root.key(),
         ctx.spec.entries(root),
         1,

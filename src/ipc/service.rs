@@ -259,14 +259,13 @@ async fn serve(
     use futures_util::stream::Stream;
     let bus: std::pin::Pin<Box<dyn Stream<Item = u8>>> =
         Box::pin(zbus::MessageStream::from(&conn).map(|_| 0u8));
-    let out: std::pin::Pin<Box<dyn Stream<Item = u8>>> =
-        Box::pin(events.then(move |event| {
-            let emitter = emitter.clone();
-            async move {
-                emit(&emitter, event).await;
-                1u8
-            }
-        }));
+    let out: std::pin::Pin<Box<dyn Stream<Item = u8>>> = Box::pin(events.then(move |event| {
+        let emitter = emitter.clone();
+        async move {
+            emit(&emitter, event).await;
+            1u8
+        }
+    }));
     let mut both = futures_util::stream::select(bus, out);
     while !stop.load(Ordering::Relaxed) {
         if both.next().await.is_none() {

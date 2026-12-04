@@ -95,5 +95,6 @@
   "paste_text_prompt": "Save the pasted text as:",
   "rename_prompt": "New name:",
   "shown": "Shown",
-  "yes": "Yes"
+  "yes": "Yes",
+  "back": "Back"
 }

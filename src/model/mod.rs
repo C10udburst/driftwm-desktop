@@ -6,11 +6,13 @@ pub mod entry;
 pub mod grid;
 pub mod item;
 pub mod mime;
+pub mod placement;
 pub mod position;
 pub mod size;
 pub mod store;
 
 pub use grid::Grid;
 pub use item::{DesktopItem, ItemKind};
+pub use placement::{News, Placements};
 pub use position::PositionStore;
 pub use size::IconSize;

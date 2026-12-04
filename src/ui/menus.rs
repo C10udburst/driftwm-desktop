@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gtk4::prelude::*;
 
 use crate::menu::render::{Rendered, Row, GROUP};
+use crate::ui::i18n::I18n;
 use crate::ui::{AppId, AppIdGuard};
 
 /// Menu windows are titled `driftwm-desktop-menu-N` so the core can find *this* menu in a
@@ -89,6 +90,18 @@ pub struct Page {
 /// a menu that opens on no page opens nowhere.
 pub const ROOT: &str = "root";
 
+/// The page a submenu row opens, given the page the row lives on and its index there.
+/// [`pages`] names pages with this and [`popup_free`] asks for them with this; if the two
+/// ever disagreed a submenu row would switch to a page that does not exist and the menu
+/// would appear to do nothing, which is exactly the bug this function exists to prevent.
+fn child_page_name(page: &str, index: usize) -> String {
+    if page == ROOT {
+        index.to_string()
+    } else {
+        format!("{page}.{index}")
+    }
+}
+
 pub fn pages(rows: &[Row]) -> Vec<Page> {
     let mut out = vec![Page {
         name: ROOT.to_string(),
@@ -101,11 +114,7 @@ pub fn pages(rows: &[Row]) -> Vec<Page> {
             if let Row::Submenu { label, rows, .. } = row {
                 // A bare `ROOT` in a pattern position would bind a name rather than compare
                 // the constant, so the comparison is spelled out.
-                let name = if path == ROOT {
-                    index.to_string()
-                } else {
-                    format!("{path}.{index}")
-                };
+                let name = child_page_name(path, index);
                 out.push(Page {
                     name: name.clone(),
                     parent: Some(path.to_string()),
@@ -120,15 +129,19 @@ pub fn pages(rows: &[Row]) -> Vec<Page> {
     out
 }
 
-/// The fallback: a real window under `driftwm.desktop.menu`, one row per entry, with/// The fallback: a real window under `driftwm.desktop.menu`, one row per entry, with
-/// submenus flattened inline. Focusable and typeable; closes on Escape (§D7, M4 — taken
-/// when a popover cannot be placed where the cursor is).
+/// The menu's surface: a real window under `driftwm.desktop.menu`, one page per submenu.
 ///
-/// It draws from `Rendered::flattened`, never from the `gio::Menu`: GLib will not hand
-/// back what a section holds (`get_item_link` answers a submenu and answers NULL for a
-/// section), so a surface laying its own rows out must be fed the row tree `render`
-/// built while it still had the entries in hand.
-pub fn popup_free(rendered: &Rendered) -> MenuSurface {
+/// A submenu is a page of the one window rather than a surface of its own: a `gtk::Popover`
+/// inside a menu is another `xdg_popup`, and a compositor that owns the canvas answers those
+/// with `surface missing from known popups`. Depth therefore costs a page instead of a round
+/// trip, and the desktop menu can still open at a canvas point, which no Wayland client can
+/// place a popup at (§D7). Focusable, typeable, closed by Escape or by losing focus.
+///
+/// It draws from `Rendered::rows`, never from the `gio::Menu`: GLib will not hand back what a
+/// section holds (`get_item_link` answers a submenu and answers NULL for a section), so a
+/// surface laying its own rows out must be fed the row tree `render` built while it still had
+/// the entries in hand.
+pub fn popup_free(rendered: &Rendered, i18n: &I18n) -> MenuSurface {
     let title = menu_title();
     let window = gtk4::Window::builder()
         .title(&title)
@@ -138,61 +151,61 @@ pub fn popup_free(rendered: &Rendered) -> MenuSurface {
     let group = rendered.actions.clone();
     window.insert_action_group(GROUP, Some(&group));
 
-    let list = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    let win_for_click = window.clone();
-    for row in rendered.flattened() {
-        match row {
-            Row::Separator => list.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal)),
-            Row::Heading(text) => list.append(
-                &gtk4::Label::builder()
-                    .label(&text)
-                    .xalign(0.0)
-                    .css_classes(["heading", "pinned"])
-                    .margin_start(10)
-                    .margin_top(6)
-                    .build(),
-            ),
-            Row::Item {
-                label,
-                icon,
-                enabled,
-                action,
-                ..
-            } => {
-                let box_ = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                if let Some(icon) = icon {
-                    box_.append(&gtk4::Image::from_icon_name(&icon));
-                }
-                box_.append(&gtk4::Label::builder().label(&label).xalign(0.0).build());
-                let btn = gtk4::Button::builder()
-                    .child(&box_)
-                    .has_frame(false)
-                    .build();
-                btn.set_halign(gtk4::Align::Fill);
-                btn.set_sensitive(enabled);
-                let sink = win_for_click.clone();
-                let group_for_click = group.clone();
-                btn.connect_clicked(move |_| {
-                    // The row's name carries the group (`desk.a12`); the group the widget
-                    // holds is that same group, so the bare name is what activates.
-                    let bare = action.split_once('.').map(|(_, n)| n).unwrap_or(&action);
-                    group_for_click.activate_action(bare, None);
-                    sink.close();
-                });
-                list.append(&btn);
-            }
-            // `flattened` has already inlined them.
-            Row::Submenu { .. } => {}
-        }
-    }
-
-    let scroller = gtk4::ScrolledWindow::builder()
-        .child(&list)
-        .min_content_width(220)
-        .max_content_width(460)
-        .propagate_natural_height(true)
+    let all = pages(rendered.rows());
+    let stack = gtk4::Stack::builder()
+        // Pages are not related in size — `Apps` is wide and crowded, `Views` is four rows —
+        // and a window that resize-jumps to its widest page looks broken on every page.
+        .hhomogeneous(false)
+        .vhomogeneous(false)
         .build();
-    window.set_child(Some(&scroller));
+    for page in &all {
+        let list = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        if let Some(parent) = page.parent.clone() {
+            // The way out, named for where it leads. A bare arrow is not a label: it is a
+            // guess the person has to make in whatever language the compositor is set to.
+            let where_to = all
+                .iter()
+                .find(|p| p.name == parent)
+                .map(|p| p.title.clone())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| i18n.tr("back", &[]));
+            list.append(&nav_row(&stack, &parent, &format!("← {where_to}"), None));
+        }
+        for (index, row) in page.rows.iter().enumerate() {
+            match row {
+                Row::Separator => {
+                    list.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+                }
+                Row::Heading(text) => list.append(&heading_label(text)),
+                Row::Item {
+                    label,
+                    icon,
+                    enabled,
+                    checked,
+                    action,
+                } => list.append(&item_row(
+                    &window,
+                    &group,
+                    label,
+                    icon.as_deref(),
+                    *enabled,
+                    *checked,
+                    action,
+                )),
+                // The page this row walks to, already built above: `pages` named it with the
+                // same function, so the name cannot point at a page that is not there.
+                Row::Submenu { label, icon, .. } => list.append(&nav_row(
+                    &stack,
+                    &child_page_name(&page.name, index),
+                    label,
+                    icon.as_deref(),
+                )),
+            }
+        }
+        stack.add_named(&scrolled(&list), Some(&page.name));
+    }
+    stack.set_visible_child_name(ROOT);
+    window.set_child(Some(&stack));
 
     let key = gtk4::EventControllerKey::new();
     {
@@ -226,6 +239,188 @@ pub fn popup_free(rendered: &Rendered) -> MenuSurface {
         win.present();
     });
     MenuSurface { window, title }
+}
+
+/// A label that truncates rather than widening the menu. The whole string stays reachable as
+/// a tooltip, so a long entry costs a hover instead of a horizontal scrollbar.
+///
+/// `width_chars` is the part that matters as much as `max_width_chars`: an ellipsising label
+/// will ask for as little as one character if it is allowed to, and a menu whose window
+/// collapses to icon-plus-ellipsis shows nothing but "O…" and "b…". Twenty-four characters is
+/// the width a menu can be read at; forty-six is where it stops growing.
+fn row_label(text: &str) -> gtk4::Label {
+    let label = gtk4::Label::builder()
+        .label(text)
+        .xalign(0.0)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .width_chars(24)
+        .max_width_chars(46)
+        .build();
+    label.set_tooltip_text(Some(text));
+    label.set_hexpand(true);
+    label
+}
+
+/// A section title: reads as a heading, is not clickable.
+fn heading_label(text: &str) -> gtk4::Label {
+    let label = row_label(text);
+    label.add_css_class("heading");
+    label.add_css_class("pinned");
+    label.set_margin_start(10);
+    label.set_margin_top(6);
+    label
+}
+
+/// A row that does something, and then gets out of the way.
+fn item_row(
+    window: &gtk4::Window,
+    group: &gtk4::gio::SimpleActionGroup,
+    label: &str,
+    icon: Option<&str>,
+    enabled: bool,
+    checked: bool,
+    action: &str,
+) -> gtk4::Button {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    if let Some(icon) = icon {
+        row.append(&gtk4::Image::from_icon_name(icon));
+    }
+    // The tick is text, not an icon: a theme that does not ship `object-checked` would
+    // otherwise leave a hole where the state a person just set is supposed to show.
+    let text = if checked {
+        format!("✓  {label}")
+    } else {
+        label.to_string()
+    };
+    row.append(&row_label(&text));
+    let btn = gtk4::Button::builder().child(&row).has_frame(false).build();
+    btn.set_halign(gtk4::Align::Fill);
+    btn.set_sensitive(enabled);
+    let sink = window.clone();
+    let group = group.clone();
+    let action = action.to_string();
+    btn.connect_clicked(move |_| {
+        // The row's name carries the group (`desk.a12`); the group the widget holds is that
+        // same group, so the bare name is what activates.
+        let bare = action.split_once('.').map(|(_, n)| n).unwrap_or(&action);
+        group.activate_action(bare, None);
+        sink.close();
+    });
+    btn
+}
+
+/// A row that changes page — into a submenu, or back out of one. Changing page is not an
+/// answer, so this one does not close the window.
+fn nav_row(stack: &gtk4::Stack, page: &str, label: &str, icon: Option<&str>) -> gtk4::Button {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    if let Some(icon) = icon {
+        row.append(&gtk4::Image::from_icon_name(icon));
+    }
+    row.append(&row_label(label));
+    if !label.starts_with('←') {
+        // Something behind this row. The Back row already points where it goes.
+        let deeper = gtk4::Label::builder().label("›").xalign(1.0).build();
+        deeper.add_css_class("dim-label");
+        row.append(&deeper);
+    }
+    let btn = gtk4::Button::builder().child(&row).has_frame(false).build();
+    btn.set_halign(gtk4::Align::Fill);
+    let stack = stack.clone();
+    let page = page.to_string();
+    btn.connect_clicked(move |_| stack.set_visible_child_name(&page));
+    btn
+}
+
+/// The viewport around one page. Never sideways: a menu that scrolls horizontally makes the
+/// reader hunt for the right-hand end of a label, which is the opposite of what a menu is
+/// for. Height is the axis genuinely worth scrolling — a submenu with ninety entries is a
+/// real thing an installed system produces.
+fn scrolled(child: &impl gtk4::prelude::IsA<gtk4::Widget>) -> gtk4::ScrolledWindow {
+    gtk4::ScrolledWindow::builder()
+        .child(child)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .min_content_width(220)
+        .max_content_width(460)
+        .max_content_height(560)
+        .propagate_natural_height(true)
+        .build()
+}
+
+#[cfg(test)]
+mod naming {
+    use super::*;
+    use crate::menu::render::Row;
+
+    fn item(label: &str) -> Row {
+        Row::Item {
+            label: label.into(),
+            icon: None,
+            enabled: true,
+            checked: false,
+            action: format!("desk.{label}"),
+        }
+    }
+
+    fn submenu(label: &str, rows: Vec<Row>) -> Row {
+        Row::Submenu {
+            label: label.into(),
+            icon: None,
+            rows,
+        }
+    }
+
+    /// The invariant that makes a submenu row work: the surface asks for the page named by
+    /// `child_page_name(page, index)`, and `pages` is what names them. If the two ever
+    /// disagree, the row switches to a page that is not there and the menu looks dead —
+    /// which is a bug no screenshot of the root page can show.
+    #[test]
+    fn every_submenu_row_names_a_page_that_exists() {
+        let tree = vec![
+            item("new_folder"),
+            submenu(
+                "Apps",
+                vec![submenu("Office", vec![item("writer")]), item("files")],
+            ),
+            submenu("Views", vec![item("zoom")]),
+            item("quit"),
+        ];
+        let all = pages(&tree);
+        let names: Vec<&str> = all.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["root", "1", "1.0", "2"],
+            "the whole tree, at depth"
+        );
+
+        for page in &all {
+            for (index, row) in page.rows.iter().enumerate() {
+                if let Row::Submenu { label, .. } = row {
+                    let want = child_page_name(&page.name, index);
+                    assert!(
+                        names.contains(&want.as_str()),
+                        "the `{label}` row on page {} asks for {want:?}, which was never built",
+                        page.name
+                    );
+                    let child = all.iter().find(|p| p.name == want).unwrap();
+                    assert_eq!(
+                        child.parent.as_deref(),
+                        Some(page.name.as_str()),
+                        "Back from {want} must lead here"
+                    );
+                    assert_eq!(child.title, *label);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tree_without_submenus_is_one_page_and_no_back_row() {
+        let all = pages(&[item("a"), item("b")]);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].name, ROOT);
+        assert_eq!(all[0].parent, None);
+    }
 }
 
 /// The menus the core has opened, so they can be popped down together and dead ones

@@ -38,6 +38,10 @@ DESKTOP_BIN="${DESKTOP_BIN:-}"             # empty → `cargo run` from this sou
 SOCKET_NAME="${SOCKET_NAME:-headless-0}"   # weston's socket name
 WIDTH="${WIDTH:-1024}"
 HEIGHT="${HEIGHT:-768}"
+# weston's pixman renderer cannot mmap the dmabuf buffers a nested GL compositor presents
+# ("dmabuf import failed to mmap"), so the renderer is a knob: RENDERER=gl for a machine
+# whose mesa can do it, pixman where only CPU buffers exist.
+RENDERER="${RENDERER:-pixman}"
 
 RUN="$DEBUG_DIR/run"                        # private XDG_RUNTIME_DIR for the stack
 LOGS="$DEBUG_DIR/logs"
@@ -51,7 +55,11 @@ die()  { printf '\033[31m[debug]\033[0m %s\n' "$*" >&2; exit 1; }
 
 # --------------------------------------------------------------------------- helpers
 
-need_dirs() { mkdir -p "$RUN" "$LOGS" "$SHOTS" "$FIXTURE"; }
+need_dirs() {
+  mkdir -p "$RUN" "$LOGS" "$SHOTS" "$FIXTURE"
+  # weston refuses a runtime dir it does not own exclusively, and says so only as a warning.
+  chmod 700 "$RUN" 2>/dev/null || true
+}
 
 # Known-content desktop dir, so grid placement, icons and menus are reproducible.
 fixture_contents() {
@@ -102,13 +110,20 @@ pid_of() { [ -f "$RUN/$1.pid" ] && kill -0 "$(cat "$RUN/$1.pid")" 2>/dev/null; }
 
 # A private session bus: portals (Open With…, Properties) and our own
 # org.driftwm.Desktop IPC need one, and a headless sandbox usually has none.
+# A private session bus, always, unless SHARE_BUS=1. On the caller's bus our desktop has to
+# win `org.driftwm.Desktop`, and if a real driftwm-desktop is running in the session that
+# debugging this one is — the usual case, since the bug being chased is on that desktop — the
+# debug instance exits at once and every experiment below quietly measures someone else's
+# process. A private bus also makes portal behaviour deterministic (absent, so the fallback
+# path is the one exercised).
 start_bus() {
-  if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+  if [ "${SHARE_BUS:-0}" = "1" ] && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
     printf '%s\n' "$DBUS_SESSION_BUS_ADDRESS" > "$RUN/bus.addr"
-    log "reusing the caller's session bus"
+    warn "reusing the caller's session bus (SHARE_BUS=1): org.driftwm.Desktop may be taken"
     return 0
   fi
   command -v dbus-daemon >/dev/null 2>&1 || { warn "no dbus-daemon: portals and org.driftwm.Desktop will be unavailable"; return 1; }
+  rm -f "$RUN/bus.addr"
   dbus-daemon --session --print-address=3 3>"$RUN/bus.addr" >"$LOGS/dbus.log" 2>&1 &
   echo $! > "$RUN/dbus.pid"
   wait_for 10 "private session bus" test -s "$RUN/bus.addr"
@@ -155,7 +170,7 @@ cmd_up() {
 
   log "weston: headless/pixman ${WIDTH}x${HEIGHT} socket=$SOCKET_NAME"
   XDG_RUNTIME_DIR="$RUN" "${WESTON}weston" \
-      --debug --backend=headless --renderer=pixman \
+      --debug --backend=headless --renderer="$RENDERER" \
       --width="$WIDTH" --height="$HEIGHT" --socket="$SOCKET_NAME" --idle-time=0 \
       > "$LOGS/weston.log" 2>&1 &
   echo $! > "$RUN/weston.pid"

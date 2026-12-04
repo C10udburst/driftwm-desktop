@@ -157,6 +157,9 @@ pub enum UiInbound {
     /// A child process we started has exited.
     #[allow(dead_code)]
     ChildExited { id: u32, ok: bool },
+    /// Ctrl-C, `kill`, or a session going down: write the layout out and exit, on the UI
+    /// thread, through the same path a menu item takes.
+    Quit,
 }
 
 /// The handle worker threads hold. Cheap to clone; every method is non-blocking, and no

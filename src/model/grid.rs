@@ -6,6 +6,7 @@
 //! of jittering with label height. Canvas units are zoom-invariant: no zoom factor
 //! appears anywhere below.
 
+#[cfg(test)]
 use std::collections::HashSet;
 
 /// A point in canvas units, Y-up, as `driftwm msg move` takes it.
@@ -40,10 +41,26 @@ impl Grid {
         (round_i32(x), round_i32(y))
     }
 
-    /// The first slot whose centre nothing occupies yet.
-    pub fn first_free_slot(&self, camera: (f64, f64), taken: &HashSet<Point>) -> usize {
+    /// Is nothing standing in this cell? "Occupied" is proximity, not equality: a slot is
+    /// spoken for when something sits within half a cell of its centre. Equality was the
+    /// bug — slots are camera-relative, the camera moves while the first icons are still
+    /// being measured, and a point that was slot 0 for the old camera is nothing like slot 0
+    /// for the new one, so every icon that arrived late was handed slot 0 again and landed
+    /// on top of one that was already there.
+    pub fn cell_taken(&self, centre: Point, occupied: &[Point]) -> bool {
+        let rx = (self.spacing[0] / 2).max(1);
+        let ry = (self.spacing[1] / 2).max(1);
+        occupied
+            .iter()
+            .any(|p| (p.0 - centre.0).abs() < rx && (p.1 - centre.1).abs() < ry)
+    }
+
+    /// The first cell nothing stands in. `occupied` holds the points things actually are at —
+    /// remembered placements and reported positions — in the same canvas space the grid
+    /// computes for `camera`.
+    pub fn first_free_slot(&self, camera: (f64, f64), occupied: &[Point]) -> usize {
         let mut slot = 0usize;
-        while taken.contains(&self.slot_centre(camera, slot)) {
+        while self.cell_taken(self.slot_centre(camera, slot), occupied) {
             slot += 1;
             // A desktop with more items than sane slots is a bug in the caller, not a
             // loop we should sit in forever.
@@ -121,11 +138,60 @@ mod tests {
     #[test]
     fn first_free_slot_skips_taken_centres() {
         let g = Grid::default();
-        let mut taken = HashSet::new();
+        let mut taken: Vec<Point> = Vec::new();
         assert_eq!(g.first_free_slot((0.0, 0.0), &taken), 0);
-        taken.insert(g.slot_centre((0.0, 0.0), 0));
-        taken.insert(g.slot_centre((0.0, 0.0), 1));
+        taken.push(g.slot_centre((0.0, 0.0), 0));
+        taken.push(g.slot_centre((0.0, 0.0), 1));
         assert_eq!(g.first_free_slot((0.0, 0.0), &taken), 2);
+    }
+
+    /// The regression this whole function exists for: the camera moved between the pass that
+    /// placed the first icons and the pass that places the rest, so nothing in `occupied`
+    /// equals any slot centre exactly — and three late icons were handed slot 0.
+    #[test]
+    fn a_cell_is_taken_by_what_stands_near_it_not_by_an_exact_match() {
+        let g = Grid::default();
+        let settled = g.slot_centre((0.0, 0.0), 0);
+        // The camera has drifted by a few pixels since that icon was placed.
+        assert_eq!(
+            g.first_free_slot((12.0, -7.0), &[settled]),
+            1,
+            "slot 0 of a drifted camera is still the cell the icon occupies"
+        );
+        // A whole cell away, though, and the cell is free again — proximity has a limit, and
+        // without one the grid would run away from every icon on the canvas.
+        assert_eq!(g.first_free_slot((0.0, 0.0), &[settled]), 1);
+        assert_eq!(g.first_free_slot((140.0, -100.0), &[settled]), 0);
+    }
+
+    /// Icons that arrive late (their size lands a snapshot or two after their window) must
+    /// still get their own cell, whatever the camera did in between.
+    #[test]
+    fn six_icons_never_share_a_cell_across_passes_with_a_moving_camera() {
+        let g = Grid::default();
+        let mut occupied: Vec<Point> = Vec::new();
+        let cameras = [
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (-31.0, 9.0),
+            (-31.0, 9.0),
+            (5.0, -3.0),
+            (5.0, -3.0),
+        ];
+        for camera in cameras {
+            let centre = g.slot_centre(camera, g.first_free_slot(camera, &occupied));
+            assert!(
+                !g.cell_taken(centre, &occupied),
+                "{centre:?} was placed on top of {occupied:?}"
+            );
+            occupied.push(centre);
+        }
+        assert_eq!(occupied.len(), 6);
+        assert_eq!(
+            occupied.iter().collect::<HashSet<_>>().len(),
+            6,
+            "six placements, six cells"
+        );
     }
 
     #[test]

@@ -92,11 +92,10 @@ pub struct Core {
     /// The canvas point the most recent menu was opened at. A menu on the desktop has no
     /// target item, so this is the only "here" its `%canvas_x%` and friends can mean.
     menu_point: Option<Point>,
-    /// The last point we asked the compositor for each of our windows to sit at, per
-    /// window id. A report that differs from this *after* we asked is the user's drag;
-    /// a report from a window we never asked about is the compositor's own initial
-    /// placement and says nothing (§5.2).
-    placed: HashMap<u64, Point>,
+    /// Per window: whether we have asked for a placement, whether the compositor has
+    /// honoured it, and therefore whether a report elsewhere is the user's doing or merely
+    /// configure traffic still in flight (§5.2). The reasoning lives in `model::placement`.
+    placements: crate::model::placement::Placements,
     /// Size we last asked for, so a resize is not re-sent every snapshot.
     asked_size: HashMap<u64, Size>,
     /// Where the compositor last said each of our windows is, in canvas units.
@@ -140,7 +139,7 @@ impl Core {
     fn new(
         main_loop: gtk4::glib::MainLoop,
         paths: Paths,
-        cfg: ConfigFile,
+        mut cfg: ConfigFile,
         lang: Option<&str>,
         bridge: Bridge,
         stop: Arc<AtomicBool>,
@@ -154,7 +153,17 @@ impl Core {
 
         // State first: a desktop that was told to show its dotfiles shows them from the
         // first frame, not from the second.
-        let positions = PositionStore::load(&paths.state);
+        let had_state = paths.state.exists();
+        let mut positions = PositionStore::load(&paths.state);
+        // A size chosen on the menu and a size in the config file are the same setting seen
+        // from two ends: the config is the default, the state file is the choice made on top
+        // of it. Once there is a state file the choice wins, or "Large" would hold for
+        // exactly one session.
+        if had_state {
+            cfg.desktop.icon_size = positions.default_size;
+        } else {
+            positions.default_size = cfg.desktop.icon_size;
+        }
         let show_hidden = positions.show_hidden.unwrap_or(cfg.desktop.show_hidden);
         let items = store::index(&store::scan(&paths.desktop_dir, show_hidden, i18n.lang()));
         let grid = Grid::new(cfg.grid.columns, cfg.grid.spacing, cfg.grid.origin);
@@ -217,7 +226,7 @@ impl Core {
             windows: Vec::new(),
             win_ids: HashMap::new(),
             menu_point: None,
-            placed: HashMap::new(),
+            placements: crate::model::placement::Placements::default(),
             asked_size: HashMap::new(),
             reported: HashMap::new(),
             client,
@@ -312,9 +321,6 @@ impl Core {
             let on_event =
                 Rc::new(move |ev| with_core(&weak, move |core| core.on_widget_event(ev)));
             let window = Rc::new(IconWindow::new(item, &self.view_for(item), on_event));
-            // The window title is the join key between our item and the compositor's
-            // `WindowInfo`, so it is the file name and nothing prettier.
-            window.set_title(name);
             window.show();
             self.windows.push(Rc::clone(&window));
         }
@@ -502,26 +508,45 @@ impl Core {
         self.update_status();
     }
 
-    /// Record what the user did to one of our windows.
+    /// Record what the user did to one of our windows, if anything.
     ///
-    /// The compositor answers every snapshot with the position it settled on. Until we
-    /// have asked for a position ourselves that number is driftwm's own choice — it places
-    /// a new widget at the camera centre — so the first reports are ignored rather than
-    /// saved, which is what used to collapse the whole grid onto `(0, 0)`. Drift *after*
-    /// we placed a window is the user's drag: remember it, and stop asking, so the next
-    /// layout pass does not fight the grab (§5.2).
+    /// A report is only meaningful against what we asked for, and the difference between two
+    /// sentences arrives on one channel: *"not there yet"* — configure still in flight, an
+    /// animation still running, driftwm's own map-time placement of a freshly mapped widget —
+    /// and *"it moved and stopped"*, which is somebody having moved it. Believing the first
+    /// one is how a saved desktop ends up with three icons in one cell and a `(0, 0)` nobody
+    /// chose; the machine behind this refuses to (§5.2).
     fn reconcile(&mut self, w: &WindowInfo) {
         let reported = (w.position[0], w.position[1]);
-        let Some(wanted) = self.placed.get(&w.id).copied() else {
+        let Some(name) = ui::icon_name_of(&w.title).map(str::to_string) else {
             return;
         };
-        let Some(name) = ui::icon_name_of(&w.title) else {
-            return;
-        };
-        if off(reported, wanted, TOLERANCE) {
-            self.positions.set_position(name, reported);
-            self.placed.insert(w.id, reported);
-            self.save_positions();
+        let news = self.placements.report(w.id, reported, TOLERANCE);
+        match news {
+            crate::model::placement::News::Ignore => {}
+            crate::model::placement::News::Honoured => {}
+            crate::model::placement::News::Reassert { at } => {
+                // Not there yet. Asking again is the whole recovery: driftwm's placement of a
+                // new widget lands after ours, and the second request wins.
+                if let Some(client) = &self.client {
+                    if let Err(e) = client.move_to(w.id, at.0, at.1) {
+                        tracing::debug!("re-assert {name}: {e}");
+                    }
+                }
+            }
+            crate::model::placement::News::GivenUp => {
+                tracing::warn!(
+                    "{name}: driftwm will not move window {} where asked; leaving it alone",
+                    w.id
+                );
+            }
+            crate::model::placement::News::Adopted { at } => {
+                // A drag, a keybinding, or `driftwm msg move`: whatever the person did to the
+                // icon is now the layout. Held in memory until the window stops — a gesture
+                // writes the file once, not once per frame.
+                self.positions.set_position(&name, at);
+            }
+            crate::model::placement::News::Settled => self.save_positions(),
         }
     }
 
@@ -531,7 +556,16 @@ impl Core {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let mut taken: HashSet<Point> = HashSet::new();
+        // What is already standing on the canvas, in canvas units: the placement we remember
+        // for each icon, and — for the icons we have never placed, which driftwm dropped
+        // wherever its own placement policy felt like — where the compositor says they are
+        // right now. Both matter, because the grid is camera-relative and the camera is not
+        // still while the first icons are being measured: an icon that arrives two snapshots
+        // late computes its slot against a camera that has moved, and the only thing telling
+        // it that slot 0 is already somebody else's is the distance to where that somebody
+        // actually is.
+        let mut on_canvas: Vec<(u64, Point)> = Vec::new();
+        let mut waiting: Vec<(String, u64, Size)> = Vec::new();
         let mut jobs: Vec<(String, u64, Point, Size)> = Vec::new();
 
         for window in self.windows.clone() {
@@ -545,30 +579,31 @@ impl Core {
                 // for a 1x1 widget would flash. `update_size` wakes us when it lands.
                 continue;
             }
-            let centre = match self.positions.position(&name) {
-                Some(p) => p,
-                None => {
-                    let slot = self.grid.first_free_slot(self.camera, &taken);
-                    self.grid.slot_centre(self.camera, slot)
+            match self.positions.position(&name) {
+                Some(p) => {
+                    on_canvas.push((id, p));
+                    jobs.push((name, id, p, size));
                 }
-            };
-            taken.insert(centre);
+                None => waiting.push((name, id, size)),
+            }
+        }
+        for (name, id, size) in waiting {
+            let around: Vec<Point> = on_canvas
+                .iter()
+                .filter(|(other, _)| *other != id)
+                .map(|(_, p)| *p)
+                .collect();
+            let slot = self.grid.first_free_slot(self.camera, &around);
+            let centre = self.grid.slot_centre(self.camera, slot);
+            tracing::debug!(
+                "slot {name} (window {id}) → cell {slot} at {centre:?}, {around:?} with camera {:?}",
+                self.camera
+            );
+            on_canvas.push((id, centre));
             jobs.push((name, id, centre, size));
         }
 
         for (name, id, centre, size) in jobs {
-            let already_asked = self.placed.get(&id).copied();
-            // A gesture in flight owns the window: asking again mid-drag fights the grab,
-            // so a pending mismatch is left for the next snapshot to resolve.
-            if let Some(wanted) = already_asked {
-                if off(
-                    self.reported.get(&id).copied().unwrap_or(wanted),
-                    wanted,
-                    TOLERANCE,
-                ) {
-                    continue;
-                }
-            }
             if self.positions.position(&name).is_none() {
                 self.positions.set_position(&name, centre);
             }
@@ -586,7 +621,7 @@ impl Core {
                     tracing::debug!("place {name}: {e}");
                 }
                 self.asked_size.insert(id, size);
-                self.placed.insert(id, anchored);
+                self.placements.ask(id, anchored);
                 if anchored != centre {
                     self.positions.set_position(&name, anchored);
                 }
@@ -599,15 +634,22 @@ impl Core {
                 if let Err(e) = client.move_to(id, centre.0, centre.1) {
                     tracing::debug!("place {name}: {e}");
                 }
-                self.placed.insert(id, centre);
+                self.placements.ask(id, centre);
             }
         }
+        // A window that has stopped moving is the only reason to write here: the frames of a
+        // drag are one decision, and `reconcile` flushes it when the motion ends.
         self.save_positions();
     }
 
-    fn save_positions(&self) {
+    fn save_positions(&mut self) {
         match self.positions.save(&self.paths.state) {
-            Ok(()) => self.events.positions_saved(),
+            Ok(()) => {
+                // Whatever was held in memory for a window that had not stopped is on disk
+                // now, so the next report of the same position is not news.
+                self.placements.mark_saved();
+                self.events.positions_saved();
+            }
             Err(e) => tracing::error!("{e}"),
         }
     }
@@ -698,7 +740,7 @@ impl Core {
                 if self.items.contains_key(&name) {
                     self.positions.set_position(&name, (at[0], at[1]));
                     if let Some(id) = self.win_ids.get(&name).copied() {
-                        self.placed.remove(&id);
+                        self.placements.forget(id);
                     }
                     self.save_positions();
                     self.place_all();
@@ -733,9 +775,7 @@ impl Core {
         match name {
             None => {
                 self.cfg.desktop.icon_size = preset;
-                for item in self.items.keys() {
-                    self.positions.set_icon_size(item, preset);
-                }
+                self.positions.set_default_size(preset);
             }
             Some(name) => self.positions.set_icon_size(name, preset),
         }
@@ -861,7 +901,8 @@ impl Core {
             );
             self.positions.set_position(name.as_str(), point);
         }
-        self.placed.clear();
+        // Every remembered cell is about to be replaced, and no window is mid-anything.
+        self.placements = crate::model::placement::Placements::default();
         self.save_positions();
         self.place_all();
     }
@@ -995,12 +1036,7 @@ impl Core {
         for path in written {
             if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
                 if self.positions.position(&name).is_none() {
-                    let taken: HashSet<Point> = self
-                        .items
-                        .keys()
-                        .filter_map(|n| self.positions.position(n))
-                        .collect();
-                    let slot = self.grid.first_free_slot(self.camera, &taken);
+                    let slot = self.grid.first_free_slot(self.camera, &self.occupied());
                     self.positions
                         .set_position(&name, self.grid.slot_centre(self.camera, slot));
                 }
@@ -1125,7 +1161,7 @@ impl Core {
         if rendered.is_empty() {
             return;
         }
-        let surface = menus::popup_free(&rendered);
+        let surface = menus::popup_free(&rendered, &self.i18n);
         let target = self.menu_target(root, name.as_deref(), screen);
         self.menu_point = Some(target);
         self.menu_wanted = Some((surface.title().to_owned(), target));
@@ -1644,8 +1680,7 @@ impl Core {
         self.rescan();
         if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
             if self.positions.position(&name).is_none() {
-                let taken: HashSet<Point> = self.positions_all();
-                let slot = self.grid.first_free_slot(self.camera, &taken);
+                let slot = self.grid.first_free_slot(self.camera, &self.occupied());
                 self.positions
                     .set_position(&name, self.grid.slot_centre(self.camera, slot));
                 self.save_positions();
@@ -1654,11 +1689,24 @@ impl Core {
         }
     }
 
-    fn positions_all(&self) -> HashSet<Point> {
-        self.items
+    /// The points our icons stand on, for the slot search: the placement we remember for
+    /// each of them, plus, for the ones that have settled, where the compositor says they
+    /// are. A window still being moved to its slot is deliberately missing — it is reporting
+    /// the `(0, 0)` of a configure that has not landed, and counting that as an occupied cell
+    /// is what sent new icons to the wrong end of the grid.
+    fn occupied(&self) -> Vec<Point> {
+        let mut out: Vec<Point> = self
+            .items
             .keys()
-            .filter_map(|n| self.positions.position(n))
-            .collect()
+            .filter_map(|name| self.positions.position(name))
+            .collect();
+        out.extend(
+            self.reported
+                .iter()
+                .filter(|(id, _)| self.placements.is_resting(**id))
+                .map(|(_, point)| *point),
+        );
+        out
     }
 
     fn error(&self, message: &str) {
@@ -1766,14 +1814,6 @@ pub fn run(_args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Resu
     let lang = lang.unwrap_or_else(|| cfg.desktop.lang.clone());
 
     let stop = Arc::new(AtomicBool::new(false));
-    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
-        let flag = Arc::clone(&stop);
-        // A `flag` registration is permanent and its id is `Copy`, which is exactly what
-        // we want: SIGINT stays a request to save and quit for the life of the process,
-        // never the default hard kill that would lose the layout.
-        signal_hook::flag::register(signal, flag)
-            .map_err(|e| Error::other(format!("install a signal handler: {e}")))?;
-    }
 
     let main_loop = gtk4::glib::MainLoop::new(None, false);
     let (bridge, _runner) = ui::UiRunner::new(4096)?;
@@ -1786,12 +1826,42 @@ pub fn run(_args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Resu
         Arc::clone(&stop),
     )?;
 
+    // Ctrl-C and `kill` are requests to save and quit, not hard kills. They are handled as
+    // GLib sources on the loop's own context, so the layout is written by the same code a
+    // menu item runs and nothing races the UI thread. What this is *not* is a flag some
+    // other party polls: a flag nobody reads leaves a process that survives every `kill`
+    // while its D-Bus service has already gone, which is one of the ways this desktop used to
+    // lose an afternoon's icon placement without ever appearing to exit.
+    {
+        // glib 0.22 dropped its safe unix-signal sources, so the signals arrive the way every
+        // other external fact does: a thread blocks on them and queues the work to the UI
+        // loop, which is the only thread allowed to touch a widget or the state file.
+        let mut signals = signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM])
+            .map_err(|e| Error::other(format!("install a signal handler: {e}")))?;
+        let bridge = bridge.clone();
+        std::thread::Builder::new()
+            .name("dw-signals".into())
+            .spawn(move || {
+                for signal in signals.forever() {
+                    tracing::info!("signal {signal}: saving the layout and exiting");
+                    // Retry rather than drop: this is the one message the process must not
+                    // lose, and a queue that is momentarily full is not a reason to keep
+                    // running. This thread has nothing else to do, so waiting is free.
+                    while bridge.send(UiInbound::Quit).is_err() {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+            })
+            .map_err(|e| Error::other(format!("spawn the signal thread: {e}")))?;
+    }
+
     ui::set_inbound_handler(move |batch| {
         let weak = core_weak();
         for item in batch {
             match item {
                 UiInbound::Snapshot(state) => with_core(&weak, |core| core.on_snapshot(*state)),
                 UiInbound::FsChanged => with_core(&weak, |core| core.rescan()),
+                UiInbound::Quit => with_core(&weak, |core| core.quit()),
                 UiInbound::ConfigChanged => {
                     with_core(&weak, |core| {
                         match ConfigFile::load(&core.paths.config) {
@@ -1840,9 +1910,10 @@ pub fn run(_args: Args, paths: Paths, lang: Option<String>, _json: bool) -> Resu
     // and a listener would wait forever for news of a desktop that is, in fact, running.
     core.borrow().events.ready();
     main_loop.run();
-    let core = core.borrow_mut();
-    core.save_positions();
-    drop(core);
+    // Whatever the last gesture left in memory goes out here. Quitting from the menu, from
+    // Ctrl-C and from `kill` make the same promise, and the loop can also end because the
+    // compositor went away.
+    core.borrow_mut().save_positions();
     tracing::debug!("driftwm-desktop stopped");
     Ok(())
 }
