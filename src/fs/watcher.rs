@@ -74,9 +74,16 @@ pub fn spawn(desktop: &Path, config: Option<&Path>, bridge: Bridge) -> Result<Wa
         .map_err(|e| Error::other(format!("watch {}: {e}", desktop.display())))?;
     if let Some(cfg) = config {
         if let Some(parent) = cfg.parent() {
-            // Not fatal: a missing config watch costs hot reload, nothing else.
+            // Most people have no config file and therefore no config directory, and a
+            // directory that does not exist cannot be watched. Make it first: hot reload is
+            // then waiting for the first `config.toml` to appear, rather than the daemon
+            // announcing on every start that it could not watch something nobody asked about.
+            if !parent.is_dir() {
+                std::fs::create_dir_all(parent).ok();
+            }
+            // Not fatal either way: a missing config watch costs hot reload, nothing else.
             if let Err(e) = watcher.watch(parent, RecursiveMode::NonRecursive) {
-                tracing::warn!("cannot watch {}: {e}", parent.display());
+                tracing::debug!("cannot watch {}: {e}", parent.display());
             }
         }
     }
