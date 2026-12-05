@@ -43,7 +43,7 @@ report and the rest of the menu is kept.
 | --- | --- | --- |
 | `lang` | `"auto"` | locale for labels: `en`, `pl`, `pl-PL`, anything; `--lang` wins over this |
 | `icon_size` | `"md"` | preset for items with no per-item override — `sm`, `md`, `lg`, `xl` |
-| `icon_backing` | `0.0`, and `0.3` in the file the first run writes | 0.0–1.0. A plate behind every icon, painted as `alpha(currentColor, a)`: pale on a light palette, dark on a dark one, with the hover and selection highlights lifted above it. Absent from a config it is 0.0 — nothing behind an icon, as this desktop did before the option existed; the file the first run writes starts at 0.3, because a label that survives any wallpaper is the friendlier place to begin. Raise or lower it when a wallpaper swallows or frames the labels |
+| `icon_backing` | `0.0`, and `0.3` in the file the first run writes | 0.0–1.0. A plate behind every icon, painted as `alpha(@theme_bg_color, a)` — the same colour the theme gives right-click menu popovers, so the plate reads as menu surface rather than selection — with the hover and selection highlights lifted above it. Absent from a config it is 0.0 — nothing behind an icon, as this desktop did before the option existed; the file the first run writes starts at 0.3, because a label that survives any wallpaper is the friendlier place to begin. Raise or lower it when a wallpaper swallows or frames the labels |
 | `show_hidden` | `false` | dotfiles on the desktop, like every other desktop |
 | `terminal` | `""` | last resort for "open a terminal here", tried after the portal and `$TERMINAL` |
 | `icon_theme` | `""` | name an icon theme for file and launcher icons; empty follows the system |

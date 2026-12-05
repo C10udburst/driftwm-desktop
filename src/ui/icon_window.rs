@@ -150,10 +150,11 @@ window.desktop-icon-window > *:not(.desktop-icon):not(.desktop-icon-hover):not(.
 
 /// The stylesheet for one `[desktop] icon_backing` value.
 ///
-/// The plate is `alpha(currentColor, a)` rather than a shipped grey, so it is a pale plate on a
-/// light palette and a dark one on a dark palette, in whatever theme the person is running. The
-/// highlights are the same colour lifted above it, because a backing that the pointer highlight
-/// cannot be seen against has eaten the feedback that says "this icon is the one you are on".
+/// The plate is `alpha(@theme_bg_color, a)`: the theme token the menu popovers are painted
+/// with, so the plate reads as the same surface the right-click menus sit on rather than a
+/// tint of the selection colour. The highlights stay foreground-based and lifted above it, so
+/// a backing that the pointer highlight cannot be seen against has not eaten the feedback that
+/// says "this icon is the one you are on".
 ///
 /// `a = 0.0` reproduces what the desktop has always done: nothing behind an icon at all.
 fn backing_css(opacity: f64) -> String {
@@ -161,7 +162,7 @@ fn backing_css(opacity: f64) -> String {
     let lift = |extra: f64| (a + extra).min(1.0);
     format!(
         r#".desktop-icon {{
-  background-color: alpha(currentColor, {a:.3});
+  background-color: alpha(@theme_bg_color, {a:.3});
   background-image: none;
 }}
 .desktop-icon:hover,
@@ -645,14 +646,17 @@ mod tests {
         // than merely faint — and out-of-range values must not produce `alpha(…, 14)`.
         let none = backing_css(0.0);
         assert!(
-            none.contains("background-color: alpha(currentColor, 0.000)"),
+            none.contains("background-color: alpha(@theme_bg_color, 0.000)"),
             "{none}"
         );
         let absurd = backing_css(14.0);
-        assert!(absurd.contains("alpha(currentColor, 1.000)"), "{absurd}");
+        assert!(absurd.contains("alpha(@theme_bg_color, 1.000)"), "{absurd}");
         assert!(!absurd.contains("14"), "{absurd}");
         let light = backing_css(-3.0);
-        assert!(light.contains("alpha(currentColor, 0.000)"), "{light}");
+        assert!(
+            light.contains("alpha(@theme_bg_color, 0.000)"),
+            "{light}"
+        );
     }
 
     #[test]
@@ -661,7 +665,7 @@ mod tests {
         // the selection disappear into the plate they are supposed to sit on.
         let css = backing_css(0.2);
         let plate = css
-            .split_once("background-color: alpha(currentColor, ")
+            .split_once("background-color: alpha(@theme_bg_color, ")
             .unwrap()
             .1
             .split(')')

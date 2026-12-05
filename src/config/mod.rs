@@ -187,9 +187,9 @@ pub struct DesktopSettings {
     /// How much of a backing plate to paint behind every icon, 0.0 to 1.0. Zero is the
     /// default and the historic behaviour: an icon is text and a picture floating on the
     /// canvas, with nothing behind it. Some wallpapers make a label unreadable, and the fix
-    /// is a plate the same colour as the text at low alpha — which is why this is an alpha
-    /// of `currentColor` rather than a colour of our own: a light palette gets a pale plate,
-    /// a dark one a dark plate, and neither needs a theme.
+    /// is a plate at low alpha — which is why this is an alpha of `@theme_bg_color`, the
+    /// colour the theme gives right-click menu popovers, rather than a colour of our own: a
+    /// light palette gets a pale plate, a dark one a dark plate, and neither needs a theme.
     pub icon_backing: f64,
 }
 
