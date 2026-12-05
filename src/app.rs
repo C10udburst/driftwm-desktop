@@ -1704,7 +1704,15 @@ impl Core {
     /// `run_entry`; this is the code behind the ids that need live state (§6.3).
     fn run_builtin(&mut self, builtin: Builtin, target: Option<String>) {
         let item = target.as_ref().and_then(|n| self.items.get(n)).cloned();
-        let path = || item.clone().map(|i| i.path.clone()).unwrap_or_default();
+        // Canvas rows have no icon target: they act on the desktop directory
+        // itself, the way the CLI verbs do. An empty path here made every
+        // spawn fail with ENOENT, because current_dir("") never resolves.
+        let desktop_dir = self.paths.desktop_dir.clone();
+        let path = || {
+            item.clone()
+                .map(|i| i.path.clone())
+                .unwrap_or_else(|| desktop_dir.clone())
+        };
         match builtin {
             Builtin::NewFolder => self.ask_name(true),
             Builtin::NewFile => self.ask_name(false),
