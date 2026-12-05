@@ -66,6 +66,13 @@ pub enum MenuSurface {
         /// popup hung off somebody's icon window has to leave that window standing.
         anchor: gtk4::Window,
         owns_anchor: bool,
+        /// False once the anchor has left the compositor's window list. A surface that
+        /// is already out of sight is skipped rather than touched: there is nothing left
+        /// to pop down, nothing to raise, and tracking it again would only resurrect a
+        /// window the taskbar has forgotten.
+        alive: Rc<Cell<bool>>,
+        /// Takes an owned anchor down exactly once, whichever way the menu ends.
+        kill_anchor: Rc<dyn Fn()>,
         title: String,
     },
 }
@@ -76,20 +83,21 @@ impl MenuSurface {
             MenuSurface::Window { window, .. } => window.close(),
             MenuSurface::Popup {
                 popover,
-                anchor,
                 owns_anchor,
+                alive,
+                kill_anchor,
                 ..
             } => {
+                if !alive.get() {
+                    return;
+                }
                 // `popdown` releases the grab, which is the part that has to happen now.
-                // Destroying the anchor inside a click on one of its descendants would be
-                // destroying the widget the signal is still walking up from, so that waits for
-                // the idle, by which time the click is long finished.
+                // The anchor's destruction — when this menu owns it — waits for the idle,
+                // because destroying a widget inside a click on one of its descendants
+                // would be destroying the widget the signal is still walking up from.
                 popover.popdown();
                 if *owns_anchor {
-                    // Out of sight immediately, destroyed once the click has finished walking.
-                    anchor.set_visible(false);
-                    let anchor = anchor.clone();
-                    gtk4::glib::idle_add_local_once(move || anchor.destroy());
+                    kill_anchor();
                 }
             }
         }
@@ -98,7 +106,9 @@ impl MenuSurface {
     pub fn is_visible(&self) -> bool {
         match self {
             MenuSurface::Window { window, .. } => window.is_visible(),
-            MenuSurface::Popup { popover, .. } => popover.is_visible(),
+            MenuSurface::Popup {
+                popover, alive, ..
+            } => alive.get() && popover.is_visible(),
         }
     }
 
@@ -145,8 +155,14 @@ impl MenuSurface {
 
     /// Raise the popup, once the anchor is where the menu was asked to open.
     pub fn show_popup(&self) {
-        if let MenuSurface::Popup { popover, .. } = self {
-            popover.popup();
+        if let MenuSurface::Popup {
+            popover, alive, ..
+        } = self
+        {
+            // A surface that died to an outside click has no popup left to raise.
+            if alive.get() {
+                popover.popup();
+            }
         }
     }
 }
@@ -297,13 +313,41 @@ pub fn popup_on(
     popover.set_has_arrow(!owns_anchor);
     popover.set_autohide(true);
     popover.insert_action_group(GROUP, Some(&rendered.actions));
+    // One guard owns an owned anchor's death: Escape, a row click, `close_all`, and the
+    // click-outside that autohide turns into a bare popdown all funnel through it, and
+    // the flag makes the destroy happen exactly once.
+    let alive = Rc::new(Cell::new(true));
+    let kill_anchor: Rc<dyn Fn()> = {
+        let anchor = anchor.clone();
+        let alive = Rc::clone(&alive);
+        Rc::new(move || {
+            if !alive.replace(false) {
+                return;
+            }
+            // Out of sight immediately — the taskbar hears about the window leaving the
+            // compositor right here — and destroyed once the click that ended the menu
+            // has finished walking, which is destroying a widget from inside a signal
+            // walk and takes the signal's own path down with it.
+            anchor.set_visible(false);
+            let anchor = anchor.clone();
+            gtk4::glib::idle_add_local_once(move || anchor.destroy());
+        })
+    };
+    // `autohide` is the person clicking outside: the popover pops itself down without
+    // anybody calling `dismiss`, so the anchor would otherwise outlive the menu and sit
+    // in the taskbar's window list until the next row happened to destroy it. `closed`
+    // is the one signal every way out fires.
+    if owns_anchor {
+        let kill = Rc::clone(&kill_anchor);
+        popover.connect_closed(move |_| kill());
+    }
     let dismiss = {
         let popover = popover.clone();
-        let anchor = anchor.clone();
+        let kill = Rc::clone(&kill_anchor);
         Rc::new(move || {
             popover.popdown();
             if owns_anchor {
-                anchor.destroy();
+                kill();
             }
         }) as Rc<dyn Fn()>
     };
@@ -330,6 +374,8 @@ pub fn popup_on(
         popover,
         anchor: anchor.clone(),
         owns_anchor,
+        alive,
+        kill_anchor,
         title,
     }
 }
@@ -455,6 +501,19 @@ fn heading_label(text: &str) -> gtk4::Label {
     label
 }
 
+/// A row's icon: an absolute path is painted from the file, a name from the theme —
+/// the same split the icon windows use, because a generated webapp's `Icon=` is a
+/// path into the store and a themed name is not.
+fn row_icon(icon: &str) -> gtk4::Image {
+    let image = gtk4::Image::new();
+    if icon.contains('/') || icon.ends_with(".svg") || icon.ends_with(".png") {
+        image.set_from_file(Some(icon));
+    } else {
+        image.set_icon_name(Some(icon));
+    }
+    image
+}
+
 /// A row that does something, and then gets out of the way.
 fn item_row(
     close: &Rc<dyn Fn()>,
@@ -466,7 +525,7 @@ fn item_row(
 ) -> gtk4::Button {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     if let Some(icon) = icon {
-        row.append(&gtk4::Image::from_icon_name(icon));
+        row.append(&row_icon(icon));
     }
     // The tick is text, not an icon: a theme that does not ship `object-checked` would
     // otherwise leave a hole where the state a person just set is supposed to show.
@@ -502,7 +561,7 @@ fn item_row(
 fn nav_row(stack: &gtk4::Stack, page: &str, label: &str, icon: Option<&str>) -> gtk4::Button {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     if let Some(icon) = icon {
-        row.append(&gtk4::Image::from_icon_name(icon));
+        row.append(&row_icon(icon));
     }
     row.append(&row_label(label));
     if !label.starts_with('←') {

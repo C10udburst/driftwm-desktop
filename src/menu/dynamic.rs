@@ -132,7 +132,7 @@ fn apps(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
         rows.push(AppRow {
             id: id.clone(),
             name,
-            icon: themed_icon_name(&app),
+            icon: app_icon(&app),
             categories: categories_of(&app),
         });
     }
@@ -167,8 +167,8 @@ fn apps(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
         .into_iter()
         .map(|g| MenuEntry {
             path: format!("dynamic.apps.category.{}", g.category),
-            label: g.category,
-            icon: None,
+            label: category_label(ctx.i18n, &g.category),
+            icon: settings.show_icon.then(|| category_icon(&g.category)).flatten(),
             kind: MenuKind::Submenu(g.rows.into_iter().map(leaf).collect()),
             checked: None,
         })
@@ -209,7 +209,7 @@ fn open_with(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
         rows.push(AppRow {
             id,
             name: app.display_name().to_string(),
-            icon: themed_icon_name(app),
+            icon: app_icon(app),
             categories: categories_of(app),
         });
     };
@@ -245,7 +245,7 @@ fn open_with(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
         rest.push(AppRow {
             id,
             name: app.display_name().to_string(),
-            icon: themed_icon_name(&app),
+            icon: app_icon(&app),
             categories: categories_of(&app),
         });
     }
@@ -264,8 +264,8 @@ fn open_with(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
 
     entries.extend(groups.into_iter().map(|g| MenuEntry {
         path: format!("dynamic.open_with.category.{}", g.category),
-        label: g.category,
-        icon: None,
+        label: category_label(ctx.i18n, &g.category),
+        icon: category_icon(&g.category),
         kind: MenuKind::Submenu(g.rows.into_iter().map(|r| leaf(r, "open_with")).collect()),
         checked: None,
     }));
@@ -381,13 +381,88 @@ fn open_in(ctx: &BuildContext<'_>) -> Vec<MenuEntry> {
         .collect()
 }
 
-/// An app's themed icon name, or `None` when it exposes a full path or nothing at all.
-fn themed_icon_name(app: &gtk4::gio::AppInfo) -> Option<String> {
+/// An app's icon: a themed name, or — for `Icon=/abs/path.png`, which GLib hands back
+/// as a `FileIcon` — the path itself. The menu surface paints a path with
+/// `Image::set_from_file`, exactly as the icon windows do, so a webapp generated with
+/// a packaged icon file shows its icon in the Apps menu instead of a blank slot.
+fn app_icon(app: &gtk4::gio::AppInfo) -> Option<String> {
     let icon = app.icon()?;
-    // Only a themed icon can be named; a `FileIcon` would need a path-to-icon loader in
-    // the menu surface, which the popover does not offer.
-    icon.downcast_ref::<gtk4::gio::ThemedIcon>()
-        .and_then(|t| t.names().first().map(|n| n.to_string()))
+    if let Some(t) = icon.downcast_ref::<gtk4::gio::ThemedIcon>() {
+        return t.names().first().map(|n| n.to_string());
+    }
+    icon.downcast_ref::<gtk4::gio::FileIcon>()
+        .and_then(|f| f.file().path())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// The i18n key a category's menu label is translated through: `AudioVideo` →
+/// `category_audio_video`, `Game` → `category_game`. A category nobody translated
+/// keeps its raw name — see [`category_label`].
+fn category_label_key(category: &str) -> String {
+    let mut out = String::from("category_");
+    for (i, c) in category.chars().enumerate() {
+        if c.is_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.extend(c.to_lowercase());
+    }
+    out
+}
+
+/// A category's menu label, translated when the catalogue answers and the raw
+/// freedesktop name otherwise, so a missing translation is the current behaviour
+/// rather than a key printed on screen.
+fn category_label(i18n: &crate::ui::i18n::I18n, category: &str) -> String {
+    let key = category_label_key(category);
+    if i18n.has(&key) {
+        i18n.tr(&key, &[])
+    } else {
+        category.to_string()
+    }
+}
+
+/// Icon candidates for a category, best first: the names the Breeze theme — and most
+/// others — carry, then the symbolic variants Adwaita ships, then a generic that
+/// every theme has. Resolution against the live theme happens here, the same walk
+/// the desktop icons do (D8).
+fn category_icon_candidates(category: &str) -> &'static [&'static str] {
+    match category {
+        "AudioVideo" | "Audio" => {
+            &["applications-multimedia", "applications-multimedia-symbolic", "audio-x-generic"]
+        }
+        "Video" => {
+            &["applications-multimedia", "applications-multimedia-symbolic", "video-x-generic"]
+        }
+        "Development" => {
+            &["applications-development", "applications-engineering-symbolic", "text-x-generic"]
+        }
+        "Education" => {
+            &["applications-education", "applications-science", "applications-science-symbolic"]
+        }
+        "Game" => &["applications-games", "applications-games-symbolic"],
+        "Graphics" => &["applications-graphics", "applications-graphics-symbolic"],
+        "Network" => &["applications-internet", "applications-network", "network-workgroup"],
+        "Office" => &["applications-office", "libreoffice-startcenter"],
+        "Settings" => &["preferences-system", "preferences-desktop"],
+        "System" => &["applications-system", "applications-system-symbolic", "computer"],
+        "Utility" => &["applications-utilities", "applications-utilities-symbolic"],
+        "Other" => &["applications-other", "application-x-executable"],
+        _ => &["application-x-executable"],
+    }
+}
+
+/// The category's icon, resolved against the theme in force: the first candidate the
+/// theme has, else the first candidate, else nothing. Without a display there is no
+/// theme to ask, and a menu built in that state is a test's, not a person's.
+fn category_icon(category: &str) -> Option<String> {
+    let candidates = category_icon_candidates(category);
+    let display = gtk4::gdk::Display::default()?;
+    let theme = gtk4::IconTheme::for_display(&display);
+    candidates
+        .iter()
+        .find(|name| theme.has_icon(name))
+        .or_else(|| candidates.first())
+        .map(|s| (*s).to_string())
 }
 
 /// An application's freedesktop categories.
@@ -452,6 +527,45 @@ mod tests {
             name: name.into(),
             icon: None,
             categories: cats.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn every_category_label_translates_and_every_icon_chain_has_a_first_choice() {
+        let h = harness();
+        for category in MAIN_CATEGORIES.iter().copied().chain(["Other"]) {
+            let key = category_label_key(category);
+            assert!(
+                h.i18n.has(&key),
+                "{category}: the label key {key} has no English entry, so the menu would print the key"
+            );
+            let label = category_label(&h.i18n, category);
+            assert_ne!(label, key, "{category}: untranslated");
+            assert!(!label.is_empty(), "{category}: empty label");
+            assert!(
+                !category_icon_candidates(category).is_empty(),
+                "{category}: no icon candidates"
+            );
+        }
+        // The key is the raw name lowercased with words split: what a catalogue author
+        // would guess before opening the file.
+        assert_eq!(category_label_key("AudioVideo"), "category_audio_video");
+        assert_eq!(category_label_key("Game"), "category_game");
+        assert_eq!(category_label_key("Other"), "category_other");
+    }
+
+    #[test]
+    fn every_shipped_catalogue_answers_every_category() {
+        // English is compiled in and Polish ships in `assets/locales`; a category key
+        // missing from either prints its own name in that language, so both are checked.
+        for lang in ["en", "pl"] {
+            let mut c = I18n::load(None);
+            c.set_lang(lang);
+            assert_eq!(c.lang(), lang, "{lang} did not resolve");
+            for category in MAIN_CATEGORIES.iter().copied().chain(["Other"]) {
+                let key = category_label_key(category);
+                assert!(c.has(&key), "{lang}:{key} is missing, so {category} prints untranslated");
+            }
         }
     }
 

@@ -238,9 +238,9 @@ where
                 let item = gtk4::gio::MenuItem::new(Some(&entry.label), None);
                 item.set_submenu(Some(&sub));
                 if let Some(icon) = entry.icon.as_deref() {
-                    // `ThemedIcon` rather than a parsed icon: nothing is looked up here,
-                    // the surface resolves the name when it paints.
-                    item.set_icon(&gtk4::gio::ThemedIcon::new(icon));
+                    // A name or a path — `icon_for` tells them apart. Nothing is looked up
+                    // here; the surface resolves the icon when it paints.
+                    item.set_icon(&icon_for(icon));
                 }
                 section.append_item(&item);
                 have_items = true;
@@ -306,9 +306,9 @@ where
                     item = gtk4::gio::MenuItem::new(Some(&entry.label), Some(&action_id));
                 }
                 if let Some(icon) = entry.icon.as_deref() {
-                    // `ThemedIcon` rather than a parsed icon: nothing is looked up here,
-                    // the surface resolves the name when it paints.
-                    item.set_icon(&gtk4::gio::ThemedIcon::new(icon));
+                    // A name or a path — `icon_for` tells them apart. Nothing is looked up
+                    // here; the surface resolves the icon when it paints.
+                    item.set_icon(&icon_for(icon));
                 }
                 section.append_item(&item);
                 have_items = true;

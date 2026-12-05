@@ -91,5 +91,18 @@
   "back": "Back",
   "sort_by_type": "Sort by Type",
   "sort_by_size": "Sort by Size",
-  "sort_by_date": "Sort by Date"
+  "sort_by_date": "Sort by Date",
+  "category_audio_video": "Audio & Video",
+  "category_audio": "Audio",
+  "category_video": "Video",
+  "category_development": "Development",
+  "category_education": "Education",
+  "category_game": "Games",
+  "category_graphics": "Graphics",
+  "category_network": "Network",
+  "category_office": "Office",
+  "category_settings": "Settings",
+  "category_system": "System",
+  "category_utility": "Utilities",
+  "category_other": "Other"
 }
